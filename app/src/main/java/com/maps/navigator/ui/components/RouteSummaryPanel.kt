@@ -68,7 +68,7 @@ fun RouteSummaryPanel(
                 )
             } else {
                 Row(
-                    verticalAlignment = Alignment.Baseline,
+                    verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.SpaceBetween,
                     modifier = Modifier.fillMaxWidth()
                 ) {

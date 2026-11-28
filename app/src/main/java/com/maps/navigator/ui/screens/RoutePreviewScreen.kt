@@ -268,7 +268,7 @@ private fun RoutePreviewBottomPanel(
 
             // Primary summary row
             Row(
-                verticalAlignment = Alignment.Baseline,
+                verticalAlignment = Alignment.Bottom,
                 horizontalArrangement = Arrangement.spacedBy(12.dp)
             ) {
                 Text(

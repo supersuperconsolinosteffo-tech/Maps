@@ -42,7 +42,7 @@ class CameraController(
 
     fun attachGestureListener(map: MapLibreMap) {
         map.addOnCameraMoveStartedListener { reason ->
-            if (reason == MapLibreMap.OnCameraMoveStartedListener.REASON_GESTURE) {
+            if (reason == MapLibreMap.OnCameraMoveStartedListener.REASON_API_GESTURE) {
                 isCameraAnimationRunning = false
                 if (_isFollowingUser.value) {
                     _isFollowingUser.value = false
