@@ -109,19 +109,37 @@ jobs:
           set -euo pipefail
           ./gradlew assembleRelease --stacktrace 2>&1 | tee /tmp/step-release.log
 
-      - name: Verify Generated APKs (Size, SHA-256 & AAPT2 Badging)
+      - name: Verify & Prepare Release APK Assets (Size, SHA-256, AAPT2 & Test-Signature)
         run: |
           set -euo pipefail
           AAPT2=$(find "$ANDROID_HOME/build-tools" -name aapt2 -type f | sort -V | tail -n 1)
+          APKSIGNER=$(find "$ANDROID_HOME/build-tools" -name apksigner -type f | sort -V | tail -n 1)
+
+          mkdir -p dist-apks
+          cp app/build/outputs/apk/debug/app-debug.apk dist-apks/MapsNavigator-v1.0.0-debug.apk
+          cp app/build/outputs/apk/release/app-release-unsigned.apk dist-apks/MapsNavigator-v1.0.0-release-unsigned.apk
+
+          # Sign a directly installable copy of the R8-minified Release APK using the
+          # ephemeral Android debug keystore generated on the runner (zero repo secrets)
+          "$APKSIGNER" sign \
+            --ks "$HOME/.android/debug.keystore" \
+            --ks-pass pass:android \
+            --key-pass pass:android \
+            --out dist-apks/MapsNavigator-v1.0.0-release-signed.apk \
+            app/build/outputs/apk/release/app-release-unsigned.apk
+          "$APKSIGNER" verify --verbose dist-apks/MapsNavigator-v1.0.0-release-signed.apk | head -n 6
+
+          (cd dist-apks && sha256sum *.apk > SHA256SUMS.txt)
+
           {
             echo ""
             echo "### Generated APK Verification"
-            find app/build/outputs/apk -type f -name "*.apk" | sort | while read -r apk; do
+            for apk in dist-apks/*.apk; do
               SIZE_BYTES=$(stat -c%s "$apk")
               SIZE_HUMAN=$(ls -lh "$apk" | awk '{print $5}')
               SHA=$(sha256sum "$apk" | awk '{print $1}')
               echo "- **$apk**: $SIZE_HUMAN ($SIZE_BYTES bytes) | SHA-256: \`$SHA\`"
-              "$AAPT2" dump badging "$apk" | head -n 12 | sed 's/^/  > /'
+              "$AAPT2" dump badging "$apk" | head -n 8 | sed 's/^/  > /'
             done
           } | tee -a /tmp/ci-summary.txt
 
@@ -130,18 +148,54 @@ jobs:
         uses: actions/upload-artifact@v7
         with:
           name: maps-debug-apk
-          path: app/build/outputs/apk/debug/*.apk
+          path: dist-apks/MapsNavigator-v1.0.0-debug.apk
           if-no-files-found: error
           retention-days: 30
 
-      - name: Upload Release APK Artifact
+      - name: Upload Release APK Artifacts (Signed & Unsigned)
         id: upload_release
         uses: actions/upload-artifact@v7
         with:
           name: maps-release-apk
-          path: app/build/outputs/apk/release/*.apk
+          path: |
+            dist-apks/MapsNavigator-v1.0.0-release-signed.apk
+            dist-apks/MapsNavigator-v1.0.0-release-unsigned.apk
+            dist-apks/SHA256SUMS.txt
           if-no-files-found: error
           retention-days: 30
+
+      - name: Publish APKs to GitHub Release (v1.0.0)
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          TAG="v1.0.0"
+          NOTES_FILE=/tmp/release-notes.md
+          cat << EOF > "$NOTES_FILE"
+          ## MapsNavigator v1.0.0 — Android GPS Turn-by-Turn Navigation
+
+          Built from commit \`${{ github.sha }}\` on branch \`${{ github.ref_name }}\` (Gradle 8.13, AGP 8.13.2, Kotlin 2.2.21, Android SDK 36, MapLibre Native 13.6.1).
+
+          ### APK Downloads
+          - **\`MapsNavigator-v1.0.0-release-signed.apk\`** — R8-minified & resource-shrunk Release APK signed with an ephemeral test/debug key for direct installation on Android 8.0+ (API 26+) devices.
+          - **\`MapsNavigator-v1.0.0-debug.apk\`** — Debug APK (\`com.maps.navigator.debug\`) for side-by-side testing and \`adb\` debugging.
+          - **\`MapsNavigator-v1.0.0-release-unsigned.apk\`** — R8-minified unsigned Release APK (\`com.maps.navigator\`) ready for signing with a production keystore via \`apksigner\`.
+          - **\`SHA256SUMS.txt\`** — SHA-256 checksums.
+
+          \`\`\`
+          $(cat dist-apks/SHA256SUMS.txt)
+          \`\`\`
+          EOF
+
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release edit "$TAG" --title "MapsNavigator v1.0.0" --notes-file "$NOTES_FILE"
+            gh release upload "$TAG" dist-apks/* --clobber
+          else
+            gh release create "$TAG" dist-apks/* \
+              --target "${{ github.sha }}" \
+              --title "MapsNavigator v1.0.0" \
+              --notes-file "$NOTES_FILE"
+          fi
 
       - name: Upload Unit Test, Lint & R8 Mapping Reports
         if: always()

@@ -2,6 +2,18 @@
 
 Applicazione Android nativa leggera per la navigazione stradale turn-by-turn basata su **Kotlin**, **Jetpack Compose**, **MapLibre Native Android SDK**, **OpenStreetMap**, **Photon** e **OSRM**, senza dipendenze da Google Play Services né chiavi API proprietarie.
 
+## Download APK
+
+I file `.apk` compilati sono pubblicati direttamente su GitHub:
+
+1. **GitHub Releases (download diretto `.apk` senza `.zip`)**:
+   - Pagina Release: [`https://github.com/supersuperconsolinosteffo-tech/Maps/releases/tag/v1.0.0`](https://github.com/supersuperconsolinosteffo-tech/Maps/releases/tag/v1.0.0)
+   - Release pronta da installare (R8 minified, test-signed): `MapsNavigator-v1.0.0-release-signed.apk`
+   - Debug pronta da installare: `MapsNavigator-v1.0.0-debug.apk`
+   - Release non firmata (per firma con keystore proprio): `MapsNavigator-v1.0.0-release-unsigned.apk`
+2. **GitHub Actions Artifacts**:
+   - Scheda **Actions** → workflow **Android CI & APK Build** → artefatti `maps-release-apk` e `maps-debug-apk`.
+
 ## Architettura
 
 Modulo singolo `:app` (`com.maps.navigator`) strutturato in layer disaccoppiati e privi di cicli:
