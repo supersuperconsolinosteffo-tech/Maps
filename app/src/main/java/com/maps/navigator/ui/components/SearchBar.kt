@@ -107,7 +107,9 @@ fun SearchBar(
                             .padding(end = 4.dp),
                         strokeWidth = 2.2.dp
                     )
-                } else if (query.isNotEmpty()) {
+                }
+
+                if (query.isNotEmpty()) {
                     IconButton(onClick = onClearQuery) {
                         Text(
                             text = "✕",
