@@ -316,11 +316,21 @@ jobs:
               cat emulator-validation-out/device-checks.log
               echo '```'
             fi
-            if [ "${{ job.status }}" != "success" ] && [ -f /tmp/connected-test.log ]; then
-              echo "### Connected Test Failure Tail"
-              echo '```'
-              tail -n 90 /tmp/connected-test.log
-              echo '```'
+            if [ "${{ job.status }}" != "success" ]; then
+              if [ -f /tmp/emulator-boot.log ]; then
+                echo "### Emulator Boot Log"
+                echo '```'
+                tail -n 90 /tmp/emulator-boot.log
+                echo '```'
+              fi
+              if [ -f /tmp/connected-test.log ]; then
+                echo "### Connected Test Failure Tail"
+                echo '```'
+                grep -nE "^e: |error:|FAILED|FAILURE|AssertionError|Exception|Caused by:" -A 4 /tmp/connected-test.log | head -n 100 || true
+                echo "--- tail ---"
+                tail -n 60 /tmp/connected-test.log
+                echo '```'
+              fi
             fi
           } > /tmp/device-comment.md
           cat /tmp/device-comment.md >> "$GITHUB_STEP_SUMMARY"
