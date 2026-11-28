@@ -231,8 +231,8 @@ jobs:
           AVDMANAGER=$(find "$SDK_DIR" -name avdmanager -type f | sort -V | tail -n 1)
           export PATH="$(dirname "$SDKMANAGER"):$SDK_DIR/platform-tools:$SDK_DIR/emulator:$PATH"
 
-          yes | "$SDKMANAGER" --sdk_root="$SDK_DIR" --licenses > /dev/null || true
-          yes | "$SDKMANAGER" --sdk_root="$SDK_DIR" --install \
+          (yes || true) | "$SDKMANAGER" --sdk_root="$SDK_DIR" --licenses > /dev/null
+          (yes || true) | "$SDKMANAGER" --sdk_root="$SDK_DIR" --install \
             "platform-tools" \
             "emulator" \
             "platforms;android-36" \
@@ -345,6 +345,12 @@ jobs:
               echo '```'
             fi
             if [ "${{ job.status }}" != "success" ]; then
+              if [ -f /tmp/sdk-install.log ]; then
+                echo "### SDK Install Tail"
+                echo '```'
+                tail -n 30 /tmp/sdk-install.log
+                echo '```'
+              fi
               if [ -f /tmp/emulator-boot.log ]; then
                 echo "### Emulator Boot Log"
                 echo '```'
