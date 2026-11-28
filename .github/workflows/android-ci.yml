@@ -9,6 +9,9 @@ on:
       - main
   workflow_dispatch:
 
+permissions:
+  contents: write
+
 concurrency:
   group: android-ci-${{ github.ref }}
   cancel-in-progress: true
@@ -21,33 +24,49 @@ jobs:
 
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
 
       - name: Set up JDK 17
-        uses: actions/setup-java@v4
+        uses: actions/setup-java@v6
         with:
           distribution: temurin
           java-version: "17"
           cache: gradle
 
-      - name: Set up Android SDK 36
-        uses: android-actions/setup-android@v3
-
-      - name: Install Android SDK Platform 36 & Build-Tools 36.0.0
+      - name: Configure Android SDK 36 & Build-Tools 36.0.0
         run: |
-          yes | sdkmanager --licenses > /dev/null || true
-          sdkmanager --install "platform-tools" "platforms;android-36" "build-tools;36.0.0"
+          set -euo pipefail
+          SDK_DIR="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-/usr/local/lib/android/sdk}}"
+          SDKMANAGER=$(find "$SDK_DIR" -name sdkmanager -type f | sort -V | tail -n 1)
+          CMDLINE_BIN=$(dirname "$SDKMANAGER")
+          echo "ANDROID_HOME=$SDK_DIR" >> "$GITHUB_ENV"
+          echo "ANDROID_SDK_ROOT=$SDK_DIR" >> "$GITHUB_ENV"
+          echo "$CMDLINE_BIN" >> "$GITHUB_PATH"
+          echo "$SDK_DIR/platform-tools" >> "$GITHUB_PATH"
+
+          yes | "$SDKMANAGER" --sdk_root="$SDK_DIR" --licenses > /dev/null || true
+          "$SDKMANAGER" --sdk_root="$SDK_DIR" --install "platform-tools" "platforms;android-36" "build-tools;36.0.0"
+
           chmod +x ./gradlew
-          ./gradlew --version
+          {
+            echo "### Build Environment"
+            java -version 2>&1
+            ./gradlew --version
+            echo "Android SDK Root: $SDK_DIR"
+          } | tee /tmp/ci-summary.txt
 
       - name: Clean build directory
-        run: ./gradlew clean --stacktrace
+        run: |
+          set -euo pipefail
+          ./gradlew clean --stacktrace 2>&1 | tee /tmp/step-clean.log
 
       - name: Execute JVM Unit Tests (testDebugUnitTest)
         run: |
-          ./gradlew testDebugUnitTest --stacktrace
-          python3 - << 'PY'
+          set -euo pipefail
+          ./gradlew testDebugUnitTest --stacktrace 2>&1 | tee /tmp/step-test.log
+          python3 - << 'PY' | tee -a /tmp/ci-summary.txt
           import glob, xml.etree.ElementTree as ET
+          print("\n### JVM Unit Tests (testDebugUnitTest)")
           total = failures = errors = skipped = 0
           for f in sorted(glob.glob("app/build/test-results/testDebugUnitTest/TEST-*.xml")):
               root = ET.parse(f).getroot()
@@ -56,47 +75,59 @@ jobs:
               er = int(root.attrib.get("errors", 0))
               sk = int(root.attrib.get("skipped", 0))
               total += t; failures += fa; errors += er; skipped += sk
-              print(f"  Suite {root.attrib.get('name')}: tests={t}, failures={fa}, errors={er}")
-          print(f"TOTAL UNIT TESTS: {total} executed, {failures} failures, {errors} errors, {skipped} skipped")
+              print(f"- `{root.attrib.get('name')}`: {t} tests, {fa} failures, {er} errors")
+          print(f"**TOTAL**: {total} executed, {failures} failures, {errors} errors, {skipped} skipped")
           PY
 
       - name: Execute Android Lint (lintDebug)
         run: |
-          ./gradlew lintDebug --stacktrace
-          python3 - << 'PY'
+          set -euo pipefail
+          ./gradlew lintDebug --stacktrace 2>&1 | tee /tmp/step-lint.log
+          python3 - << 'PY' | tee -a /tmp/ci-summary.txt
           import glob, xml.etree.ElementTree as ET
+          print("\n### Android Lint (lintDebug)")
           for f in glob.glob("app/build/reports/lint-results-debug.xml"):
               issues = ET.parse(f).getroot().findall("issue")
               by_sev = {}
               for i in issues:
                   sev = i.attrib.get("severity", "Unknown")
                   by_sev[sev] = by_sev.get(sev, 0) + 1
-              print("LINT SUMMARY BY SEVERITY:", by_sev)
-              for i in issues[:20]:
+              print(f"- Summary by severity: `{by_sev}`")
+              for i in issues[:15]:
                   loc = i.find("location")
                   where = f"{loc.attrib.get('file')}:{loc.attrib.get('line')}" if loc is not None else ""
-                  print(f"  [{i.attrib.get('severity')}] {i.attrib.get('id')}: {i.attrib.get('message')} ({where})")
+                  print(f"  - [{i.attrib.get('severity')}] `{i.attrib.get('id')}`: {i.attrib.get('message')} ({where})")
           PY
 
       - name: Assemble Debug APK (assembleDebug)
-        run: ./gradlew assembleDebug --stacktrace
+        run: |
+          set -euo pipefail
+          ./gradlew assembleDebug --stacktrace 2>&1 | tee /tmp/step-debug.log
 
       - name: Assemble Release APK with R8 (assembleRelease)
-        run: ./gradlew assembleRelease --stacktrace
+        run: |
+          set -euo pipefail
+          ./gradlew assembleRelease --stacktrace 2>&1 | tee /tmp/step-release.log
 
       - name: Verify Generated APKs (Size, SHA-256 & AAPT2 Badging)
         run: |
-          echo "=== Generated APK Files ==="
-          find app/build/outputs/apk -type f -name "*.apk" -exec ls -lh {} \;
-          find app/build/outputs/apk -type f -name "*.apk" -exec sha256sum {} \;
-          AAPT2="$ANDROID_HOME/build-tools/36.0.0/aapt2"
-          for apk in $(find app/build/outputs/apk -type f -name "*.apk" | sort); do
-            echo "=== AAPT2 Badging: $apk ==="
-            "$AAPT2" dump badging "$apk" | head -n 25
-          done
+          set -euo pipefail
+          AAPT2=$(find "$ANDROID_HOME/build-tools" -name aapt2 -type f | sort -V | tail -n 1)
+          {
+            echo ""
+            echo "### Generated APK Verification"
+            find app/build/outputs/apk -type f -name "*.apk" | sort | while read -r apk; do
+              SIZE_BYTES=$(stat -c%s "$apk")
+              SIZE_HUMAN=$(ls -lh "$apk" | awk '{print $5}')
+              SHA=$(sha256sum "$apk" | awk '{print $1}')
+              echo "- **$apk**: $SIZE_HUMAN ($SIZE_BYTES bytes) | SHA-256: \`$SHA\`"
+              "$AAPT2" dump badging "$apk" | head -n 12 | sed 's/^/  > /'
+            done
+          } | tee -a /tmp/ci-summary.txt
 
       - name: Upload Debug APK Artifact
-        uses: actions/upload-artifact@v4
+        id: upload_debug
+        uses: actions/upload-artifact@v7
         with:
           name: maps-debug-apk
           path: app/build/outputs/apk/debug/*.apk
@@ -104,7 +135,8 @@ jobs:
           retention-days: 30
 
       - name: Upload Release APK Artifact
-        uses: actions/upload-artifact@v4
+        id: upload_release
+        uses: actions/upload-artifact@v7
         with:
           name: maps-release-apk
           path: app/build/outputs/apk/release/*.apk
@@ -113,14 +145,45 @@ jobs:
 
       - name: Upload Unit Test, Lint & R8 Mapping Reports
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: build-reports-and-mappings
           path: |
             app/build/reports/**
             app/build/test-results/**
             app/build/outputs/mapping/**
+          if-no-files-found: ignore
           retention-days: 14
+
+      - name: Publish Build Summary & Diagnostics
+        if: always()
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          {
+            echo "## CI Build Job Result: ${{ job.status }}"
+            echo "- Run URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}"
+            echo "- Debug APK Artifact URL: ${{ steps.upload_debug.outputs.artifact-url }}"
+            echo "- Release APK Artifact URL: ${{ steps.upload_release.outputs.artifact-url }}"
+            if [ -f /tmp/ci-summary.txt ]; then
+              cat /tmp/ci-summary.txt
+            fi
+            if [ "${{ job.status }}" != "success" ]; then
+              echo ""
+              echo "### Failure Tail Logs"
+              for lf in /tmp/step-*.log; do
+                if [ -f "$lf" ]; then
+                  echo "#### $lf"
+                  echo '```'
+                  tail -n 90 "$lf"
+                  echo '```'
+                fi
+              done
+            fi
+          } > /tmp/comment-body.md
+          cat /tmp/comment-body.md >> "$GITHUB_STEP_SUMMARY"
+          gh api "repos/${{ github.repository }}/commits/${{ github.sha }}/comments" \
+            -f body=@/tmp/comment-body.md > /dev/null || true
 
   device-validation:
     name: Emulator Device-Level Validation
@@ -130,71 +193,134 @@ jobs:
 
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
 
       - name: Set up JDK 17
-        uses: actions/setup-java@v4
+        uses: actions/setup-java@v6
         with:
           distribution: temurin
           java-version: "17"
           cache: gradle
 
-      - name: Enable KVM hardware acceleration
+      - name: Enable KVM & Boot Headless Android 14 (API 34) Emulator
         run: |
+          set -euo pipefail
           echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules
           sudo udevadm control --reload-rules
           sudo udevadm trigger --name-match=kvm
           ls -la /dev/kvm
 
-      - name: Install SDK 36 for Gradle connectedDebugAndroidTest
-        uses: android-actions/setup-android@v3
+          SDK_DIR="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-/usr/local/lib/android/sdk}}"
+          SDKMANAGER=$(find "$SDK_DIR" -name sdkmanager -type f | sort -V | tail -n 1)
+          AVDMANAGER=$(find "$SDK_DIR" -name avdmanager -type f | sort -V | tail -n 1)
+          echo "ANDROID_HOME=$SDK_DIR" >> "$GITHUB_ENV"
+          echo "ANDROID_SDK_ROOT=$SDK_DIR" >> "$GITHUB_ENV"
+          echo "$(dirname "$SDKMANAGER")" >> "$GITHUB_PATH"
+          echo "$SDK_DIR/platform-tools" >> "$GITHUB_PATH"
+          echo "$SDK_DIR/emulator" >> "$GITHUB_PATH"
 
-      - name: Ensure Android Platform 36 & Build-Tools 36.0.0
+          yes | "$SDKMANAGER" --sdk_root="$SDK_DIR" --licenses > /dev/null || true
+          "$SDKMANAGER" --sdk_root="$SDK_DIR" --install \
+            "platform-tools" \
+            "emulator" \
+            "platforms;android-36" \
+            "build-tools;36.0.0" \
+            "platforms;android-34" \
+            "system-images;android-34;google_apis;x86_64"
+
+          echo "no" | "$AVDMANAGER" create avd \
+            --force \
+            --name "maps_pixel_api34" \
+            --package "system-images;android-34;google_apis;x86_64" \
+            --device "pixel_6"
+
+          nohup "$SDK_DIR/emulator/emulator" \
+            -avd "maps_pixel_api34" \
+            -no-window \
+            -gpu swiftshader_indirect \
+            -no-snapshot \
+            -no-audio \
+            -no-boot-anim \
+            -memory 3072 > /tmp/emulator-boot.log 2>&1 &
+
+          "$SDK_DIR/platform-tools/adb" wait-for-device
+          for i in $(seq 1 90); do
+            BOOT=$("$SDK_DIR/platform-tools/adb" shell getprop sys.boot_completed 2>/dev/null | tr -d '\r' || true)
+            if [ "$BOOT" = "1" ]; then
+              echo "Emulator booted cleanly in $((i*2))s!"
+              break
+            fi
+            sleep 2
+          done
+
+          "$SDK_DIR/platform-tools/adb" shell settings put global window_animation_scale 0.0
+          "$SDK_DIR/platform-tools/adb" shell settings put global transition_animation_scale 0.0
+          "$SDK_DIR/platform-tools/adb" shell settings put global animator_duration_scale 0.0
+          "$SDK_DIR/platform-tools/adb" shell input keyevent 82
+
+      - name: Run Instrumented & End-to-End Device Tests on Emulator
         run: |
-          yes | sdkmanager --licenses > /dev/null || true
-          sdkmanager --install "platform-tools" "platforms;android-36" "build-tools;36.0.0"
+          set -euo pipefail
+          mkdir -p emulator-validation-out
           chmod +x ./gradlew
 
-      - name: Run Instrumented & End-to-End Device Validation on Android 14 Emulator
-        uses: reactivecircus/android-emulator-runner@v2
-        with:
-          api-level: 34
-          target: google_apis
-          arch: x86_64
-          profile: pixel_6
-          disable-animations: true
-          emulator-options: -no-window -gpu swiftshader_indirect -no-snapshot -no-audio -no-boot-anim
-          script: |
-            mkdir -p emulator-validation-out
-            adb devices -l
-            adb shell getprop ro.build.version.release
-            adb shell getprop ro.build.version.sdk
+          # Seed GNSS location at Piazza Maggiore, Bologna (lon=11.3426, lat=44.4949)
+          adb emu geo fix 11.3426 44.4949
+          sleep 2
+          adb logcat -c
 
-            # Seed realistic GNSS coordinates in Bologna (Piazza Maggiore: lon=11.3426, lat=44.4949)
-            adb emu geo fix 11.3426 44.4949
-            sleep 2
+          ./gradlew connectedDebugAndroidTest --stacktrace 2>&1 | tee /tmp/connected-test.log
 
-            adb logcat -c
-            ./gradlew connectedDebugAndroidTest --stacktrace
+          adb logcat -d | grep -E "MapsDeviceValidation|MapLibre|TextToSpeech" | tail -n 100 > emulator-validation-out/device-checks.log || true
+          cat emulator-validation-out/device-checks.log
 
-            echo "=== Device Validation Checkpoints from Logcat ==="
-            adb logcat -d | grep -E "MapsDeviceValidation|MapLibre|AndroidRuntime" | tail -n 120 | tee emulator-validation-out/device-checks.log
+          # Launch app directly, feed moving GPS coordinates, capture screenshot & service/package state
+          adb shell am start -W -n com.maps.navigator.debug/com.maps.navigator.MainActivity | tee emulator-validation-out/am-start.txt
+          adb emu geo fix 11.3426 44.4949
+          sleep 5
+          adb exec-out screencap -p > emulator-validation-out/startup-map.png
+          adb shell dumpsys package com.maps.navigator.debug | head -n 45 > emulator-validation-out/package-dump.txt
 
-            # Launch debug APK directly to capture live rendered screenshot & dumpsys verification
-            adb shell am start -W -n com.maps.navigator.debug/com.maps.navigator.MainActivity
-            adb emu geo fix 11.3426 44.4949
-            sleep 6
-            adb exec-out screencap -p > emulator-validation-out/startup-map.png
-            adb shell dumpsys package com.maps.navigator.debug | head -n 60 > emulator-validation-out/package-dump.txt
-            ls -lh emulator-validation-out/
+          adb emu kill || true
 
-      - name: Upload Emulator Validation Logs & Screenshots
+      - name: Upload Emulator Validation Artifacts
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: device-validation-results
           path: |
             emulator-validation-out/**
             app/build/reports/androidTests/**
             app/build/outputs/androidTest-results/**
+          if-no-files-found: ignore
           retention-days: 14
+
+      - name: Publish Emulator Validation Summary
+        if: always()
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          {
+            echo "## Emulator Device-Level Validation Result: ${{ job.status }}"
+            if [ -f emulator-validation-out/am-start.txt ]; then
+              echo "### Activity Cold/Warm Launch Metrics"
+              echo '```'
+              cat emulator-validation-out/am-start.txt
+              echo '```'
+            fi
+            if [ -f emulator-validation-out/device-checks.log ]; then
+              echo '### Device Checkpoints (`MapsDeviceValidation` / `MapLibre`)'
+              echo '```'
+              cat emulator-validation-out/device-checks.log
+              echo '```'
+            fi
+            if [ "${{ job.status }}" != "success" ] && [ -f /tmp/connected-test.log ]; then
+              echo "### Connected Test Failure Tail"
+              echo '```'
+              tail -n 90 /tmp/connected-test.log
+              echo '```'
+            fi
+          } > /tmp/device-comment.md
+          cat /tmp/device-comment.md >> "$GITHUB_STEP_SUMMARY"
+          gh api "repos/${{ github.repository }}/commits/${{ github.sha }}/comments" \
+            -f body=@/tmp/device-comment.md > /dev/null || true
