@@ -227,6 +227,9 @@ jobs:
           SDK_DIR="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-/usr/local/lib/android/sdk}}"
           export ANDROID_HOME="$SDK_DIR"
           export ANDROID_SDK_ROOT="$SDK_DIR"
+          export ANDROID_AVD_HOME="$HOME/.android/avd"
+          unset ANDROID_SDK_HOME || true
+          mkdir -p "$ANDROID_AVD_HOME"
           SDKMANAGER=$(find "$SDK_DIR" -name sdkmanager -type f | sort -V | tail -n 1)
           AVDMANAGER=$(find "$SDK_DIR" -name avdmanager -type f | sort -V | tail -n 1)
           export PATH="$(dirname "$SDKMANAGER"):$SDK_DIR/platform-tools:$SDK_DIR/emulator:$PATH"
@@ -246,7 +249,10 @@ jobs:
             --force \
             --name "maps_pixel_api34" \
             --package "system-images;android-34;google_apis;x86_64" \
-            --device "pixel_6"
+            --device "pixel_6" \
+            --path "$ANDROID_AVD_HOME/maps_pixel_api34.avd"
+
+          "$SDK_DIR/emulator/emulator" -list-avds
 
           "$SDK_DIR/emulator/emulator" \
             -avd "maps_pixel_api34" \
