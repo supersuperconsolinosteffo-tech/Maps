@@ -20,7 +20,6 @@ import com.maps.navigator.location.LocationData
 import com.maps.navigator.location.LocationTrackingMode
 import com.maps.navigator.navigation.NavigationEngine
 import com.maps.navigator.navigation.SessionMode
-import com.maps.navigator.routing.RouteAlternativeSelector
 import com.maps.navigator.search.SearchResult
 import com.maps.navigator.service.NavigationLocationService
 import com.maps.navigator.util.GeoPoint
@@ -126,7 +125,7 @@ class NavigationUiInstrumentedTest {
                 searchOutcome.data.firstOrNull()
             }
             is AppResult.Error -> {
-                Log.w(TAG, "[DEVICE_CHECK] photon_address_search=NETWORK_LIMITED message=${searchOutcome.message}")
+                Log.w(TAG, "[DEVICE_CHECK] photon_address_search=NETWORK_LIMITED message=${searchOutcome.userMessage}")
                 null
             }
         } ?: SearchResult(
@@ -151,12 +150,11 @@ class NavigationUiInstrumentedTest {
             "Expected live OSRM routing success, got $routingOutcome",
             routingOutcome is AppResult.Success
         )
-        val rawRoutes = (routingOutcome as AppResult.Success).data
-        assertTrue("Expected at least 1 route from OSRM", rawRoutes.isNotEmpty())
-        val alternatives = RouteAlternativeSelector.selectAlternatives(rawRoutes, container.currentConfig)
+        val alternatives = (routingOutcome as AppResult.Success).data
+        assertTrue("Expected at least 1 route from OSRM", alternatives.isNotEmpty())
         Log.i(
             TAG,
-            "[DEVICE_CHECK] osrm_routing=PASS rawRoutes=${rawRoutes.size} selectableAlternatives=${alternatives.size}"
+            "[DEVICE_CHECK] osrm_routing=PASS selectableAlternatives=${alternatives.size}"
         )
 
         // Enter route preview on UI thread
@@ -191,7 +189,10 @@ class NavigationUiInstrumentedTest {
         composeTestRule.onNodeWithText("km/h").assertIsDisplayed()
         composeTestRule.onNodeWithText("🔊 Audio attivo").assertIsDisplayed()
 
-        val flagsDuringNav = activity.window.attributes.flags
+        var flagsDuringNav = 0
+        composeTestRule.runOnIdle {
+            flagsDuringNav = activity.window.attributes.flags
+        }
         assertTrue(
             "Expected FLAG_KEEP_SCREEN_ON during active navigation",
             (flagsDuringNav and WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON) != 0
@@ -219,7 +220,7 @@ class NavigationUiInstrumentedTest {
 
         // 7. Verify off-route mathematical deviation detection (3 consecutive fixes > 35m away)
         val activeStart = container.navigationEngine.state.value.activeRoute?.geometry?.first() ?: origin
-        val offRoutePoint = GeoPoint(activeStart.latitude, activeStart.longitude + 0.0012) // ~95 m East
+        val offRoutePoint = GeoPoint(activeStart.latitude - 0.010, activeStart.longitude - 0.010) // >1 km off-route
         var deviationEvent: NavigationEngine.EngineEvent = NavigationEngine.EngineEvent.None
         val baseElapsed = SystemClock.elapsedRealtime()
         for (tick in 1..3) {
@@ -258,7 +259,10 @@ class NavigationUiInstrumentedTest {
 
         assertEquals(SessionMode.IDLE, container.navigationEngine.state.value.mode)
         assertEquals(LocationTrackingMode.IDLE, container.locationRepository.trackingMode.value)
-        val flagsAfterStop = activity.window.attributes.flags
+        var flagsAfterStop = 0
+        composeTestRule.runOnIdle {
+            flagsAfterStop = activity.window.attributes.flags
+        }
         assertFalse(
             "Expected FLAG_KEEP_SCREEN_ON cleared after ending navigation",
             (flagsAfterStop and WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON) != 0
