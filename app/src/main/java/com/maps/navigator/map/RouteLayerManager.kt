@@ -124,7 +124,7 @@ class RouteLayerManager(
                 PropertyFactory.iconImage(Expression.get("badgeImageId")),
                 PropertyFactory.iconAllowOverlap(true),
                 PropertyFactory.iconIgnorePlacement(true),
-                PropertyFactory.iconAnchor(Property.TEXT_ANCHOR_BOTTOM)
+                PropertyFactory.iconAnchor(Property.ICON_ANCHOR_BOTTOM)
             )
             style.addLayer(altLabels)
         }
@@ -138,7 +138,7 @@ class RouteLayerManager(
                 PropertyFactory.iconImage(MapStyleConfig.IMAGE_DESTINATION_PIN),
                 PropertyFactory.iconAllowOverlap(true),
                 PropertyFactory.iconIgnorePlacement(true),
-                PropertyFactory.iconAnchor(Property.TEXT_ANCHOR_BOTTOM)
+                PropertyFactory.iconAnchor(Property.ICON_ANCHOR_BOTTOM)
             )
             style.addLayer(destLayer)
         }

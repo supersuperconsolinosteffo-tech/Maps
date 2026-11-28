@@ -61,8 +61,6 @@ jobs:
           ./gradlew clean --stacktrace 2>&1 | tee /tmp/step-clean.log
 
       - name: Execute JVM Unit Tests (testDebugUnitTest)
-        id: unit_tests
-        continue-on-error: true
         run: |
           set -euo pipefail
           ./gradlew testDebugUnitTest --stacktrace 2>&1 | tee /tmp/step-test.log
@@ -82,8 +80,6 @@ jobs:
           PY
 
       - name: Execute Android Lint (lintDebug)
-        id: lint_debug
-        continue-on-error: true
         run: |
           set -euo pipefail
           ./gradlew lintDebug --stacktrace 2>&1 | tee /tmp/step-lint.log
@@ -104,31 +100,14 @@ jobs:
           PY
 
       - name: Assemble Debug APK (assembleDebug)
-        id: assemble_debug
-        continue-on-error: true
         run: |
           set -euo pipefail
           ./gradlew assembleDebug --stacktrace 2>&1 | tee /tmp/step-debug.log
 
       - name: Assemble Release APK with R8 (assembleRelease)
-        id: assemble_release
-        continue-on-error: true
         run: |
           set -euo pipefail
           ./gradlew assembleRelease --stacktrace 2>&1 | tee /tmp/step-release.log
-
-      - name: Enforce All Gradle Tasks Succeeded
-        run: |
-          echo "unit_tests=${{ steps.unit_tests.outcome }}"
-          echo "lint_debug=${{ steps.lint_debug.outcome }}"
-          echo "assemble_debug=${{ steps.assemble_debug.outcome }}"
-          echo "assemble_release=${{ steps.assemble_release.outcome }}"
-          if [ "${{ steps.unit_tests.outcome }}" != "success" ] || \
-             [ "${{ steps.lint_debug.outcome }}" != "success" ] || \
-             [ "${{ steps.assemble_debug.outcome }}" != "success" ] || \
-             [ "${{ steps.assemble_release.outcome }}" != "success" ]; then
-            exit 1
-          fi
 
       - name: Verify Generated APKs (Size, SHA-256 & AAPT2 Badging)
         run: |
