@@ -1,1 +1,62 @@
-# Maps
+# Maps — Navigatore Stradale GPS Android
+
+Applicazione Android nativa leggera per la navigazione stradale turn-by-turn basata su **Kotlin**, **Jetpack Compose**, **MapLibre Native Android SDK**, **OpenStreetMap**, **Photon** e **OSRM**, senza dipendenze da Google Play Services né chiavi API proprietarie.
+
+## Architettura
+
+Modulo singolo `:app` (`com.maps.navigator`) strutturato in layer disaccoppiati e privi di cicli:
+
+- `core/` — `AppConfig` centralizzata, `AppResult<T>` tipizzato, `DispatcherProvider`, trasporto HTTP leggero su `HttpURLConnection` con supporto gzip e cancellazione cooperativa Coroutines.
+- `location/` — `LocationManagerProvider` nativo (`LocationManager.GPS_PROVIDER` primario), `LocationFilter` (validazione fix, EMA sulla velocità km/h, interpolazione circolare bussola 359°↔1° e blocco deriva da fermo), `LocationRepository` adattivo per batteria, `SpeedLimitProvider` / `MapFeatureSpeedLimitProvider` (`maxspeed` OSM reale, mai inventato).
+- `search/` — `GeocodingProvider`, `PhotonSearchClient` (`https://photon.komoot.io/api/` con bias geografico e retry automatico se `lang` non è supportato dall'istanza), `NominatimSingleSearchClient` (solo ricerca esplicita singola, mai autocomplete), `SearchRepository` con cache LRU in memoria.
+- `routing/` — `RoutingProvider`, `OsrmRoutingClient` (`/route/v1/driving/...` con `alternatives=3&steps=true&geometries=geojson&overview=full`), `RouteParser` (`org.json`), `RouteAlternativeSelector` (filtro di comparabilità configurabile).
+- `navigation/` — `RouteGeometry` (indice spaziale dei segmenti in metri locali), `RouteProgress` (avanzamento monotono indipendente dalla UI), `RouteDeviationDetector` (soglia distanza, filtro accuratezza GPS, campioni consecutivi, cooldown), `ManeuverInterpreter` (manovre OSRM complete + istruzioni vocali in italiano), `NavigationEngine`.
+- `voice/` — `VoiceAnnouncementScheduler` (soglie adattive 500 m / 200 m / 50 m / imminente senza ripetizioni) e `VoiceGuidanceManager` (`android.speech.tts.TextToSpeech` `it-IT`).
+- `map/` — `MapLibreController`, `MapStyleConfig` (OpenFreeMap vector tiles + attribuzione `© OpenStreetMap contributors`), `RouteLayerManager` (`GeoJsonSource` e `LineLayer`/`SymbolLayer` inizializzati una sola volta e aggiornati via `setGeoJson`), `LocationMarkerManager`, `CameraController` (camera 3D 55° con auto-follow e pausa su drag).
+- `service/` — `NavigationLocationService` (`foregroundServiceType="location"`) attivo esclusivamente durante la navigazione in corso con azione rapida `"Termina"`.
+- `ui/` — `NavigationViewModel` (`StateFlow`), `NavigationScreenHost`, componenti Compose Material 3 ad alto contrasto (`ManeuverBanner`, `NextManeuverBanner`, `ManeuverIconCanvas`, `Speedometer`, `SearchBar`, `RouteSummaryPanel`, `RouteAlternativeLabel`, `MapControls`).
+
+## Requisiti di Build
+
+- **JDK 17** (`sourceCompatibility = VERSION_17`, `jvmTarget = 17`)
+- **Android SDK Platform 36** (`compileSdk = 36`, `targetSdk = 36`, `minSdk = 26`)
+
+## Comandi Gradle
+
+```bash
+./gradlew clean
+./gradlew testDebugUnitTest
+./gradlew lintDebug
+./gradlew assembleDebug
+./gradlew assembleRelease
+```
+
+Output APK generati da Android Gradle Plugin:
+- Debug: `app/build/outputs/apk/debug/app-debug.apk`
+- Release (R8 minify + shrinkResources): `app/build/outputs/apk/release/app-release-unsigned.apk` (o firmato se configurato un `signingConfig` release)
+
+## Endpoint Configurabili
+
+Tutti gli endpoint usano servizi open di default e possono essere sovrascritti a tempo di build tramite proprietà Gradle (`-P`) o a runtime tramite `AppContainer.updateConfig(...)`:
+
+```bash
+./gradlew assembleRelease \
+  -PMAP_STYLE_URL="https://tiles.openfreemap.org/styles/liberty" \
+  -PDARK_MAP_STYLE_URL="https://tiles.openfreemap.org/styles/dark" \
+  -PPHOTON_BASE_URL="https://photon.komoot.io/api/" \
+  -POSRM_BASE_URL="https://router.project-osrm.org"
+```
+
+## Continuous Integration (GitHub Actions)
+
+Il workflow `.github/workflows/android-ci.yml` esegue automaticamente su runner `ubuntu-latest` con JDK 17 e Android SDK 36:
+1. `./gradlew clean`
+2. `./gradlew testDebugUnitTest`
+3. `./gradlew lintDebug`
+4. `./gradlew assembleDebug` → artefatto `maps-debug-apk` (`app-debug.apk`)
+5. `./gradlew assembleRelease` (con R8 minify + resource shrinking) → artefatto `maps-release-apk` (`app-release-unsigned.apk`)
+6. Validazione strumentata su emulatore Android 14 (`API 34` x86_64 KVM) tramite `./gradlew connectedDebugAndroidTest` → artefatto `device-validation-results`.
+
+## Attribuzione
+
+Dati cartografici e stradali **© OpenStreetMap contributors** (ODbL). Per distribuzioni ad alto volume di traffico in produzione si raccomanda di configurare istanze self-hosted o dedicate di tile vector, Photon e OSRM tramite i parametri sopra indicati.

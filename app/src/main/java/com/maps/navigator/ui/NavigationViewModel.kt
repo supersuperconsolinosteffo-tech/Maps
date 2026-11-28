@@ -1,0 +1,636 @@
+package com.maps.navigator.ui
+
+import android.content.Context
+import androidx.lifecycle.ViewModel
+import androidx.lifecycle.ViewModelProvider
+import androidx.lifecycle.viewModelScope
+import com.maps.navigator.AppContainer
+import com.maps.navigator.core.AppConfig
+import com.maps.navigator.core.AppResult
+import com.maps.navigator.core.DispatcherProvider
+import com.maps.navigator.location.GpsSignalStatus
+import com.maps.navigator.location.LocationData
+import com.maps.navigator.location.LocationRepository
+import com.maps.navigator.location.LocationTrackingMode
+import com.maps.navigator.location.MapFeatureSpeedLimitProvider
+import com.maps.navigator.location.SpeedLimitInfo
+import com.maps.navigator.location.SpeedLimitProvider
+import com.maps.navigator.map.MapLibreController
+import com.maps.navigator.navigation.NavigationEngine
+import com.maps.navigator.navigation.NavigationState
+import com.maps.navigator.navigation.SessionMode
+import com.maps.navigator.routing.RoutingProvider
+import com.maps.navigator.search.SearchRepository
+import com.maps.navigator.search.SearchResult
+import com.maps.navigator.service.NavigationLocationService
+import com.maps.navigator.util.GeoPoint
+import com.maps.navigator.voice.VoiceEngineAvailability
+import com.maps.navigator.voice.VoiceGuidanceManager
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.SharingStarted
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.stateIn
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+import java.util.concurrent.atomic.AtomicLong
+
+/**
+ * Consolidated, immutable UI state collected once per screen with lifecycle awareness.
+ */
+data class NavigationUiState(
+    val navigation: NavigationState = NavigationState(),
+    val location: LocationData? = null,
+    val gpsStatus: GpsSignalStatus = GpsSignalStatus.IDLE,
+    val hasFineLocationPermission: Boolean = false,
+    val hasCoarseLocationPermission: Boolean = false,
+    val searchQuery: String = "",
+    val isSearchLoading: Boolean = false,
+    val searchSuggestions: List<SearchResult> = emptyList(),
+    val recentSearches: List<SearchResult> = emptyList(),
+    val isCalculatingRoute: Boolean = false,
+    val statusBannerMessage: String? = null,
+    val isFollowingCamera: Boolean = true,
+    val is3dCamera: Boolean = true,
+    val isVoiceMuted: Boolean = false,
+    val voiceAvailability: VoiceEngineAvailability = VoiceEngineAvailability.INITIALIZING,
+    val speedLimitInfo: SpeedLimitInfo = SpeedLimitInfo.UNAVAILABLE,
+    val isSettingsDialogOpen: Boolean = false,
+    val config: AppConfig = AppConfig()
+)
+
+private data class SearchAndStatusState(
+    val query: String = "",
+    val isSearching: Boolean = false,
+    val suggestions: List<SearchResult> = emptyList(),
+    val recents: List<SearchResult> = emptyList(),
+    val isCalculatingRoute: Boolean = false,
+    val bannerMessage: String? = null,
+    val hasFinePermission: Boolean = false,
+    val hasCoarsePermission: Boolean = false,
+    val speedLimit: SpeedLimitInfo = SpeedLimitInfo.UNAVAILABLE,
+    val isSettingsOpen: Boolean = false
+)
+
+/**
+ * Lightweight MVVM coordinator bridging location, Photon search, OSRM routing,
+ * the pure [NavigationEngine], [VoiceGuidanceManager], and [MapLibreController].
+ *
+ * Ensures all network and geometric operations execute off the Main Thread and
+ * cancels obsolete requests cleanly.
+ */
+class NavigationViewModel(
+    private val appContext: Context,
+    private val dispatchers: DispatcherProvider,
+    private val locationRepository: LocationRepository,
+    private val searchRepository: SearchRepository,
+    private val routingProvider: RoutingProvider,
+    private val navigationEngine: NavigationEngine,
+    private val voiceGuidanceManager: VoiceGuidanceManager,
+    val mapController: MapLibreController,
+    private val hasFinePermissionCheck: () -> Boolean,
+    private val hasCoarsePermissionCheck: () -> Boolean,
+    private val configState: StateFlow<AppConfig>,
+    private val onUpdateConfig: ((AppConfig) -> AppConfig) -> Unit
+) : ViewModel() {
+
+    private val localState = MutableStateFlow(
+        SearchAndStatusState(
+            recents = searchRepository.getRecentSelections(),
+            hasFinePermission = hasFinePermissionCheck(),
+            hasCoarsePermission = hasCoarsePermissionCheck()
+        )
+    )
+
+    private val speedLimitProvider: SpeedLimitProvider = MapFeatureSpeedLimitProvider {
+        val loc = locationRepository.currentLocation.value ?: return@MapFeatureSpeedLimitProvider null
+        mapController.queryRenderedMaxSpeedTagAt(loc.point)
+    }
+
+    private var searchDebounceJob: Job? = null
+    private var routeCalculationJob: Job? = null
+    private var activeRerouteJob: Job? = null
+    private var pendingDestinationAwaitingFix: SearchResult? = null
+    private val routeRequestCounter = AtomicLong(0L)
+    private var lastSpeedLimitStepKey: String? = null
+
+    val uiState: StateFlow<NavigationUiState> = combine(
+        navigationEngine.state,
+        locationRepository.currentLocation,
+        locationRepository.signalStatus,
+        localState,
+        combine(
+            mapController.cameraController.isFollowingUser,
+            mapController.cameraController.is3dPerspectiveEnabled,
+            voiceGuidanceManager.isMuted,
+            voiceGuidanceManager.availability,
+            combine(mapController.mapErrorMessage, configState) { mapErr, cfg -> mapErr to cfg }
+        ) { following, is3d, muted, voiceAvail, (mapErr, cfg) ->
+             AuxUiSlice(following, is3d, muted, voiceAvail, mapErr, cfg)
+        }
+    ) { navState, loc, gpsStatus, local, aux ->
+        val mergedBanner = local.bannerMessage
+            ?: navState.rerouteErrorMessage
+            ?: aux.mapError
+
+        NavigationUiState(
+            navigation = navState,
+            location = loc,
+            gpsStatus = gpsStatus,
+            hasFineLocationPermission = local.hasFinePermission,
+            hasCoarseLocationPermission = local.hasCoarsePermission,
+            searchQuery = local.query,
+            isSearchLoading = local.isSearching,
+            searchSuggestions = local.suggestions,
+            recentSearches = local.recents,
+            isCalculatingRoute = local.isCalculatingRoute,
+            statusBannerMessage = mergedBanner,
+            isFollowingCamera = aux.following,
+            is3dCamera = aux.is3d,
+            isVoiceMuted = aux.muted,
+            voiceAvailability = aux.voiceAvail,
+            speedLimitInfo = local.speedLimit,
+            isSettingsDialogOpen = local.isSettingsOpen,
+            config = aux.config
+        )
+    }.stateIn(
+        scope = viewModelScope,
+        started = SharingStarted.WhileSubscribed(5_000L),
+        initialValue = NavigationUiState(
+            hasFineLocationPermission = hasFinePermissionCheck(),
+            hasCoarseLocationPermission = hasCoarsePermissionCheck(),
+            config = configState.value
+        )
+    )
+
+    private data class AuxUiSlice(
+        val following: Boolean,
+        val is3d: Boolean,
+        val muted: Boolean,
+        val voiceAvail: VoiceEngineAvailability,
+        val mapError: String?,
+        val config: AppConfig
+    )
+
+    init {
+        mapController.onAlternativeRouteTapped = { routeId ->
+            onSelectAlternativeById(routeId)
+        }
+
+        locationRepository.refreshPermissionsAndStatus()
+        if (hasFinePermissionCheck() || hasCoarsePermissionCheck()) {
+            locationRepository.seedFromLastKnownLocation()
+        }
+
+        observeLiveLocationUpdates()
+    }
+
+    private fun observeLiveLocationUpdates() {
+        viewModelScope.launch {
+            locationRepository.currentLocation.collect { location ->
+                if (location == null) return@collect
+
+                // Complete any pending route preview calculation that was waiting for an initial GPS fix
+                val awaitingDest = pendingDestinationAwaitingFix
+                if (awaitingDest != null) {
+                    pendingDestinationAwaitingFix = null
+                    requestRoutesToDestination(location.point, awaitingDest)
+                    return@collect
+                }
+
+                if (navigationEngine.state.value.mode == SessionMode.NAVIGATING) {
+                    val event = withContext(dispatchers.default) {
+                        navigationEngine.onLocationUpdated(location)
+                    }
+                    val updatedNav = navigationEngine.state.value
+                    val progress = updatedNav.progress
+
+                    if (progress != null) {
+                        voiceGuidanceManager.onProgressUpdated(progress, location.smoothedSpeedKmh)
+                        refreshSpeedLimitIfRoadChanged(location.point, progress.currentStepIndex, progress.currentRoadName, progress.currentStepMaxSpeedKmh)
+                    }
+
+                    when (event) {
+                        is NavigationEngine.EngineEvent.RerouteRequested -> {
+                            triggerAutomaticReroute(event.sequenceId, event.origin, event.destination)
+                        }
+                        is NavigationEngine.EngineEvent.Arrived -> {
+                            NavigationLocationService.stop(appContext)
+                            locationRepository.setTrackingMode(LocationTrackingMode.IDLE)
+                        }
+                        NavigationEngine.EngineEvent.None -> Unit
+                    }
+                }
+            }
+        }
+    }
+
+    private suspend fun refreshSpeedLimitIfRoadChanged(
+        point: GeoPoint,
+        stepIndex: Int,
+        roadName: String,
+        stepMaxSpeedKmh: Int?
+    ) {
+        val stepKey = "${stepIndex}_$roadName"
+        if (stepKey == lastSpeedLimitStepKey) return
+        lastSpeedLimitStepKey = stepKey
+
+        val resolved = withContext(dispatchers.main) {
+            speedLimitProvider.getSpeedLimitForSegment(point, roadName, stepMaxSpeedKmh)
+        }
+        localState.value = localState.value.copy(speedLimit = resolved)
+    }
+
+    fun onPermissionsUpdated() {
+        val fine = hasFinePermissionCheck()
+        val coarse = hasCoarsePermissionCheck()
+        localState.value = localState.value.copy(
+            hasFinePermission = fine,
+            hasCoarsePermission = coarse
+        )
+        locationRepository.refreshPermissionsAndStatus()
+        if (fine || coarse) {
+            locationRepository.seedFromLastKnownLocation()
+            if (locationRepository.currentLocation.value == null &&
+                navigationEngine.state.value.mode == SessionMode.IDLE
+            ) {
+                locationRepository.setTrackingMode(LocationTrackingMode.SINGLE_FIX)
+            }
+        }
+    }
+
+    fun onSearchQueryChanged(newQuery: String) {
+        searchDebounceJob?.cancel()
+        localState.value = localState.value.copy(
+            query = newQuery,
+            bannerMessage = null
+        )
+
+        val trimmed = newQuery.trim()
+        val cfg = configState.value
+        if (trimmed.length < cfg.searchMinQueryLength) {
+            localState.value = localState.value.copy(
+                isSearching = false,
+                suggestions = emptyList(),
+                recents = searchRepository.getRecentSelections()
+            )
+            return
+        }
+
+        searchDebounceJob = viewModelScope.launch {
+            delay(cfg.searchDebounceMs)
+            localState.value = localState.value.copy(isSearching = true)
+            val biasPoint = locationRepository.currentLocation.value?.point
+            val result = withContext(dispatchers.io) {
+                searchRepository.autocomplete(trimmed, biasPoint)
+            }
+            when (result) {
+                is AppResult.Success -> {
+                    val emptyMsg = if (result.data.isEmpty()) "Destinazione non trovata." else null
+                    localState.value = localState.value.copy(
+                        isSearching = false,
+                        suggestions = result.data,
+                        bannerMessage = emptyMsg
+                    )
+                }
+                is AppResult.Error -> {
+                    localState.value = localState.value.copy(
+                        isSearching = false,
+                        suggestions = emptyList(),
+                        bannerMessage = result.userMessage
+                    )
+                }
+            }
+        }
+    }
+
+    fun onSubmitExplicitSearch() {
+        val trimmed = localState.value.query.trim()
+        if (trimmed.length < 3) return
+        searchDebounceJob?.cancel()
+
+        searchDebounceJob = viewModelScope.launch {
+            localState.value = localState.value.copy(isSearching = true, bannerMessage = null)
+            val biasPoint = locationRepository.currentLocation.value?.point
+            val result = withContext(dispatchers.io) {
+                searchRepository.explicitSearch(trimmed, biasPoint)
+            }
+            when (result) {
+                is AppResult.Success -> {
+                    localState.value = localState.value.copy(
+                        isSearching = false,
+                        suggestions = result.data,
+                        bannerMessage = if (result.data.isEmpty()) "Destinazione non trovata." else null
+                    )
+                }
+                is AppResult.Error -> {
+                    localState.value = localState.value.copy(
+                        isSearching = false,
+                        bannerMessage = result.userMessage
+                    )
+                }
+            }
+        }
+    }
+
+    fun onClearSearch() {
+        searchDebounceJob?.cancel()
+        localState.value = localState.value.copy(
+            query = "",
+            isSearching = false,
+            suggestions = emptyList(),
+            recents = searchRepository.getRecentSelections(),
+            bannerMessage = null
+        )
+    }
+
+    fun onDestinationSelected(destination: SearchResult) {
+        searchDebounceJob?.cancel()
+        searchRepository.recordSelection(destination)
+
+        localState.value = localState.value.copy(
+            query = destination.title,
+            isSearching = false,
+            suggestions = emptyList(),
+            recents = searchRepository.getRecentSelections(),
+            bannerMessage = null
+        )
+
+        val originLoc = locationRepository.currentLocation.value
+            ?: locationRepository.seedFromLastKnownLocation()
+
+        if (originLoc == null) {
+            if (!hasFinePermissionCheck() && !hasCoarsePermissionCheck()) {
+                localState.value = localState.value.copy(
+                    bannerMessage = "Concedi il permesso di posizione per calcolare il percorso dalla tua posizione."
+                )
+                return
+            }
+            pendingDestinationAwaitingFix = destination
+            localState.value = localState.value.copy(
+                isCalculatingRoute = true,
+                bannerMessage = "Acquisizione posizione GPS attuale…"
+            )
+            locationRepository.setTrackingMode(LocationTrackingMode.SINGLE_FIX)
+            return
+        }
+
+        requestRoutesToDestination(originLoc.point, destination)
+    }
+
+    private fun requestRoutesToDestination(origin: GeoPoint, destination: SearchResult) {
+        routeCalculationJob?.cancel()
+        val requestId = routeRequestCounter.incrementAndGet()
+
+        localState.value = localState.value.copy(
+            isCalculatingRoute = true,
+            bannerMessage = null
+        )
+
+        routeCalculationJob = viewModelScope.launch {
+            val result = withContext(dispatchers.io) {
+                routingProvider.calculateRoutes(
+                    origin = origin,
+                    destination = destination.point,
+                    maxAlternatives = configState.value.maxAlternativesRequested
+                )
+            }
+            if (requestId != routeRequestCounter.get()) return@launch
+
+            when (result) {
+                is AppResult.Success -> {
+                    navigationEngine.setRoutePreview(
+                        destination = destination,
+                        alternatives = result.data,
+                        initialOrigin = origin
+                    )
+                    localState.value = localState.value.copy(
+                        isCalculatingRoute = false,
+                        bannerMessage = null
+                    )
+                }
+                is AppResult.Error -> {
+                    localState.value = localState.value.copy(
+                        isCalculatingRoute = false,
+                        bannerMessage = result.userMessage
+                    )
+                }
+            }
+        }
+    }
+
+    fun onSelectAlternativeIndex(index: Int) {
+        val currentLoc = locationRepository.currentLocation.value
+        val changed = navigationEngine.selectRouteAlternative(index, currentLoc)
+        if (changed) {
+            voiceGuidanceManager.onRouteChanged()
+        }
+    }
+
+    private fun onSelectAlternativeById(routeId: String) {
+        val currentLoc = locationRepository.currentLocation.value
+        val changed = navigationEngine.selectRouteById(routeId, currentLoc)
+        if (changed) {
+            voiceGuidanceManager.onRouteChanged()
+        }
+    }
+
+    fun onStartNavigation() {
+        if (!hasFinePermissionCheck() && !hasCoarsePermissionCheck()) {
+            localState.value = localState.value.copy(
+                bannerMessage = "Permesso GPS necessario per avviare la navigazione."
+            )
+            return
+        }
+        val currentLoc = locationRepository.currentLocation.value
+        val started = navigationEngine.startNavigation(currentLoc)
+        if (!started) return
+
+        lastSpeedLimitStepKey = null
+        voiceGuidanceManager.ensureInitialized()
+        voiceGuidanceManager.onRouteChanged()
+        locationRepository.setTrackingMode(LocationTrackingMode.ACTIVE_NAVIGATION)
+        NavigationLocationService.start(appContext)
+        mapController.recenter()
+
+        // Speak initial upcoming maneuver if available
+        navigationEngine.state.value.progress?.let { prog ->
+            voiceGuidanceManager.onProgressUpdated(prog, currentLoc?.smoothedSpeedKmh ?: 0.0)
+        }
+    }
+
+    fun onCancelRoutePreview() {
+        routeCalculationJob?.cancel()
+        pendingDestinationAwaitingFix = null
+        navigationEngine.stopNavigation()
+        locationRepository.setTrackingMode(LocationTrackingMode.IDLE)
+        localState.value = localState.value.copy(
+            query = "",
+            isCalculatingRoute = false,
+            bannerMessage = null,
+            speedLimit = SpeedLimitInfo.UNAVAILABLE
+        )
+    }
+
+    fun onEndNavigation() {
+        activeRerouteJob?.cancel()
+        activeRerouteJob = null
+        lastSpeedLimitStepKey = null
+        navigationEngine.stopNavigation()
+        voiceGuidanceManager.stopSpeaking()
+        NavigationLocationService.stop(appContext)
+        locationRepository.setTrackingMode(LocationTrackingMode.IDLE)
+        localState.value = localState.value.copy(
+            query = "",
+            bannerMessage = null,
+            speedLimit = SpeedLimitInfo.UNAVAILABLE
+        )
+    }
+
+    fun onAppBackgroundedWithoutService() {
+        // Suspend updates if paused; active navigation continues via NavigationLocationService
+        if (navigationEngine.state.value.mode != SessionMode.NAVIGATING) {
+            locationRepository.setTrackingMode(LocationTrackingMode.IDLE)
+        }
+    }
+
+    private fun triggerAutomaticReroute(
+        sequenceId: Long,
+        origin: GeoPoint,
+        destination: SearchResult
+    ) {
+        activeRerouteJob?.cancel()
+        voiceGuidanceManager.announceRerouting()
+
+        activeRerouteJob = viewModelScope.launch {
+            val result = withContext(dispatchers.io) {
+                routingProvider.calculateRoutes(
+                    origin = origin,
+                    destination = destination.point,
+                    maxAlternatives = 0
+                )
+            }
+
+            when (result) {
+                is AppResult.Success -> {
+                    val latestLoc = locationRepository.currentLocation.value
+                    val applied = navigationEngine.onRerouteSucceeded(
+                        sequenceId = sequenceId,
+                        newAlternatives = result.data,
+                        latestLocation = latestLoc
+                    )
+                    if (applied) {
+                        lastSpeedLimitStepKey = null
+                        voiceGuidanceManager.onRouteChanged()
+                        mapController.recenter()
+                    }
+                }
+                is AppResult.Error -> {
+                    navigationEngine.onRerouteFailed(
+                        sequenceId = sequenceId,
+                        userMessage = "Impossibile ricalcolare il percorso. Mantengo l'ultimo percorso valido."
+                    )
+                }
+            }
+        }
+    }
+
+    fun onToggleVoiceMute() {
+        voiceGuidanceManager.toggleMute()
+    }
+
+    fun onRecenterCamera() {
+        if (locationRepository.currentLocation.value == null &&
+            (hasFinePermissionCheck() || hasCoarsePermissionCheck())
+        ) {
+            locationRepository.setTrackingMode(LocationTrackingMode.SINGLE_FIX)
+        }
+        mapController.recenter()
+    }
+
+    fun onToggle3dPerspective() {
+        mapController.toggle3dPerspective()
+    }
+
+    fun onZoomIn() = mapController.zoomIn()
+
+    fun onZoomOut() = mapController.zoomOut()
+
+    fun onDismissBanner() {
+        localState.value = localState.value.copy(bannerMessage = null)
+    }
+
+    fun onOpenSettings() {
+        localState.value = localState.value.copy(isSettingsOpen = true)
+    }
+
+    fun onCloseSettings() {
+        localState.value = localState.value.copy(isSettingsOpen = false)
+    }
+
+    fun onSaveEndpointSettings(
+        lightStyleUrl: String,
+        darkStyleUrl: String,
+        osrmUrl: String,
+        photonUrl: String,
+        isDarkTheme: Boolean
+    ) {
+        val cleanLight = lightStyleUrl.trim().ifEmpty { AppConfig.DEFAULT_LIGHT_STYLE_URL }
+        val cleanDark = darkStyleUrl.trim().ifEmpty { AppConfig.DEFAULT_DARK_STYLE_URL }
+        val cleanOsrm = osrmUrl.trim().ifEmpty { AppConfig.DEFAULT_OSRM_BASE_URL }
+        val cleanPhoton = photonUrl.trim().ifEmpty { AppConfig.DEFAULT_PHOTON_BASE_URL }
+
+        onUpdateConfig { current ->
+            current.copy(
+                mapStyleLightUrl = cleanLight,
+                mapStyleDarkUrl = cleanDark,
+                osrmBaseUrl = cleanOsrm,
+                photonBaseUrl = cleanPhoton
+            )
+        }
+        searchRepository.clearCache()
+        mapController.ensureStyleMatchesTheme(isDarkTheme)
+        localState.value = localState.value.copy(isSettingsOpen = false)
+    }
+
+    override fun onCleared() {
+        searchDebounceJob?.cancel()
+        routeCalculationJob?.cancel()
+        activeRerouteJob?.cancel()
+        if (navigationEngine.state.value.mode != SessionMode.NAVIGATING) {
+            locationRepository.stopAll()
+            voiceGuidanceManager.shutdown()
+        }
+        super.onCleared()
+    }
+
+    companion object {
+        fun factory(container: AppContainer, appContext: Context): ViewModelProvider.Factory {
+            return object : ViewModelProvider.Factory {
+                @Suppress("UNCHECKED_CAST")
+                override fun <T : ViewModel> create(modelClass: Class<T>): T {
+                    val mapController = MapLibreController(
+                        context = appContext,
+                        configProvider = { container.currentConfig }
+                    )
+                    return NavigationViewModel(
+                        appContext = appContext.applicationContext,
+                        dispatchers = container.dispatchers,
+                        locationRepository = container.locationRepository,
+                        searchRepository = container.searchRepository,
+                        routingProvider = container.routingProvider,
+                        navigationEngine = container.navigationEngine,
+                        voiceGuidanceManager = container.voiceGuidanceManager,
+                        mapController = mapController,
+                        hasFinePermissionCheck = container.locationManagerProvider::hasFinePermission,
+                        hasCoarsePermissionCheck = container.locationManagerProvider::hasCoarsePermission,
+                        configState = container.configFlow,
+                        onUpdateConfig = container::updateConfig
+                    ) as T
+                }
+            }
+        }
+    }
+}

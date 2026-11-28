@@ -1,0 +1,200 @@
+name: Android CI & APK Build
+
+on:
+  push:
+    branches:
+      - "**"
+  pull_request:
+    branches:
+      - main
+  workflow_dispatch:
+
+concurrency:
+  group: android-ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    name: Build, Test, Lint & Package APKs
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+          cache: gradle
+
+      - name: Set up Android SDK 36
+        uses: android-actions/setup-android@v3
+
+      - name: Install Android SDK Platform 36 & Build-Tools 36.0.0
+        run: |
+          yes | sdkmanager --licenses > /dev/null || true
+          sdkmanager --install "platform-tools" "platforms;android-36" "build-tools;36.0.0"
+          chmod +x ./gradlew
+          ./gradlew --version
+
+      - name: Clean build directory
+        run: ./gradlew clean --stacktrace
+
+      - name: Execute JVM Unit Tests (testDebugUnitTest)
+        run: |
+          ./gradlew testDebugUnitTest --stacktrace
+          python3 - << 'PY'
+          import glob, xml.etree.ElementTree as ET
+          total = failures = errors = skipped = 0
+          for f in sorted(glob.glob("app/build/test-results/testDebugUnitTest/TEST-*.xml")):
+              root = ET.parse(f).getroot()
+              t = int(root.attrib.get("tests", 0))
+              fa = int(root.attrib.get("failures", 0))
+              er = int(root.attrib.get("errors", 0))
+              sk = int(root.attrib.get("skipped", 0))
+              total += t; failures += fa; errors += er; skipped += sk
+              print(f"  Suite {root.attrib.get('name')}: tests={t}, failures={fa}, errors={er}")
+          print(f"TOTAL UNIT TESTS: {total} executed, {failures} failures, {errors} errors, {skipped} skipped")
+          PY
+
+      - name: Execute Android Lint (lintDebug)
+        run: |
+          ./gradlew lintDebug --stacktrace
+          python3 - << 'PY'
+          import glob, xml.etree.ElementTree as ET
+          for f in glob.glob("app/build/reports/lint-results-debug.xml"):
+              issues = ET.parse(f).getroot().findall("issue")
+              by_sev = {}
+              for i in issues:
+                  sev = i.attrib.get("severity", "Unknown")
+                  by_sev[sev] = by_sev.get(sev, 0) + 1
+              print("LINT SUMMARY BY SEVERITY:", by_sev)
+              for i in issues[:20]:
+                  loc = i.find("location")
+                  where = f"{loc.attrib.get('file')}:{loc.attrib.get('line')}" if loc is not None else ""
+                  print(f"  [{i.attrib.get('severity')}] {i.attrib.get('id')}: {i.attrib.get('message')} ({where})")
+          PY
+
+      - name: Assemble Debug APK (assembleDebug)
+        run: ./gradlew assembleDebug --stacktrace
+
+      - name: Assemble Release APK with R8 (assembleRelease)
+        run: ./gradlew assembleRelease --stacktrace
+
+      - name: Verify Generated APKs (Size, SHA-256 & AAPT2 Badging)
+        run: |
+          echo "=== Generated APK Files ==="
+          find app/build/outputs/apk -type f -name "*.apk" -exec ls -lh {} \;
+          find app/build/outputs/apk -type f -name "*.apk" -exec sha256sum {} \;
+          AAPT2="$ANDROID_HOME/build-tools/36.0.0/aapt2"
+          for apk in $(find app/build/outputs/apk -type f -name "*.apk" | sort); do
+            echo "=== AAPT2 Badging: $apk ==="
+            "$AAPT2" dump badging "$apk" | head -n 25
+          done
+
+      - name: Upload Debug APK Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: maps-debug-apk
+          path: app/build/outputs/apk/debug/*.apk
+          if-no-files-found: error
+          retention-days: 30
+
+      - name: Upload Release APK Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: maps-release-apk
+          path: app/build/outputs/apk/release/*.apk
+          if-no-files-found: error
+          retention-days: 30
+
+      - name: Upload Unit Test, Lint & R8 Mapping Reports
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: build-reports-and-mappings
+          path: |
+            app/build/reports/**
+            app/build/test-results/**
+            app/build/outputs/mapping/**
+          retention-days: 14
+
+  device-validation:
+    name: Emulator Device-Level Validation
+    needs: build
+    runs-on: ubuntu-latest
+    timeout-minutes: 35
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+          cache: gradle
+
+      - name: Enable KVM hardware acceleration
+        run: |
+          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules
+          sudo udevadm control --reload-rules
+          sudo udevadm trigger --name-match=kvm
+          ls -la /dev/kvm
+
+      - name: Install SDK 36 for Gradle connectedDebugAndroidTest
+        uses: android-actions/setup-android@v3
+
+      - name: Ensure Android Platform 36 & Build-Tools 36.0.0
+        run: |
+          yes | sdkmanager --licenses > /dev/null || true
+          sdkmanager --install "platform-tools" "platforms;android-36" "build-tools;36.0.0"
+          chmod +x ./gradlew
+
+      - name: Run Instrumented & End-to-End Device Validation on Android 14 Emulator
+        uses: reactivecircus/android-emulator-runner@v2
+        with:
+          api-level: 34
+          target: google_apis
+          arch: x86_64
+          profile: pixel_6
+          disable-animations: true
+          emulator-options: -no-window -gpu swiftshader_indirect -no-snapshot -no-audio -no-boot-anim
+          script: |
+            mkdir -p emulator-validation-out
+            adb devices -l
+            adb shell getprop ro.build.version.release
+            adb shell getprop ro.build.version.sdk
+
+            # Seed realistic GNSS coordinates in Bologna (Piazza Maggiore: lon=11.3426, lat=44.4949)
+            adb emu geo fix 11.3426 44.4949
+            sleep 2
+
+            adb logcat -c
+            ./gradlew connectedDebugAndroidTest --stacktrace
+
+            echo "=== Device Validation Checkpoints from Logcat ==="
+            adb logcat -d | grep -E "MapsDeviceValidation|MapLibre|AndroidRuntime" | tail -n 120 | tee emulator-validation-out/device-checks.log
+
+            # Launch debug APK directly to capture live rendered screenshot & dumpsys verification
+            adb shell am start -W -n com.maps.navigator.debug/com.maps.navigator.MainActivity
+            adb emu geo fix 11.3426 44.4949
+            sleep 6
+            adb exec-out screencap -p > emulator-validation-out/startup-map.png
+            adb shell dumpsys package com.maps.navigator.debug | head -n 60 > emulator-validation-out/package-dump.txt
+            ls -lh emulator-validation-out/
+
+      - name: Upload Emulator Validation Logs & Screenshots
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: device-validation-results
+          path: |
+            emulator-validation-out/**
+            app/build/reports/androidTests/**
+            app/build/outputs/androidTest-results/**
+          retention-days: 14

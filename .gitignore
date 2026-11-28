@@ -1,0 +1,17 @@
+# Gradle build outputs
+.gradle/
+build/
+app/build/
+
+# Android Studio / IntelliJ IDEA
+.idea/
+*.iml
+local.properties
+
+# Keystores
+*.jks
+*.keystore
+
+# OS / Editor metadata
+.DS_Store
+Thumbs.db

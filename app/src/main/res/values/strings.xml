@@ -1,0 +1,9 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">Navigatore</string>
+    <string name="osm_attribution">© OpenStreetMap contributors</string>
+    <string name="notification_channel_name">Navigazione attiva</string>
+    <string name="notification_channel_desc">Tracciamento GPS durante la navigazione stradale turn-by-turn</string>
+    <string name="notification_stop_action">Termina</string>
+    <string name="notification_title_default">Navigazione in corso</string>
+</resources>
