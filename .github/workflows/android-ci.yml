@@ -114,20 +114,39 @@ jobs:
           set -euo pipefail
           AAPT2=$(find "$ANDROID_HOME/build-tools" -name aapt2 -type f | sort -V | tail -n 1)
           APKSIGNER=$(find "$ANDROID_HOME/build-tools" -name apksigner -type f | sort -V | tail -n 1)
+          ZIPALIGN=$(find "$ANDROID_HOME/build-tools" -name zipalign -type f | sort -V | tail -n 1)
 
           mkdir -p dist-apks
           cp app/build/outputs/apk/debug/app-debug.apk dist-apks/MapsNavigator-v1.0.0-debug.apk
           cp app/build/outputs/apk/release/app-release-unsigned.apk dist-apks/MapsNavigator-v1.0.0-release-unsigned.apk
 
-          # Sign a directly installable copy of the R8-minified Release APK using the
-          # ephemeral Android debug keystore generated on the runner (zero repo secrets)
+          # Align and sign a directly installable copy of the R8-minified Release APK
+          # using an ephemeral one-time keystore in /tmp (zero signing secrets in repository)
+          rm -f /tmp/ci-ephemeral.keystore /tmp/aligned-release.apk
+          keytool -genkeypair \
+            -keystore /tmp/ci-ephemeral.keystore \
+            -storepass android \
+            -alias maps_ephemeral \
+            -keypass android \
+            -keyalg RSA \
+            -keysize 2048 \
+            -validity 10000 \
+            -dname "CN=MapsNavigator,O=OpenSource,C=IT"
+
+          "$ZIPALIGN" -p -f 4 \
+            app/build/outputs/apk/release/app-release-unsigned.apk \
+            /tmp/aligned-release.apk
+
           "$APKSIGNER" sign \
-            --ks "$HOME/.android/debug.keystore" \
+            --ks /tmp/ci-ephemeral.keystore \
+            --ks-key-alias maps_ephemeral \
             --ks-pass pass:android \
             --key-pass pass:android \
             --out dist-apks/MapsNavigator-v1.0.0-release-signed.apk \
-            app/build/outputs/apk/release/app-release-unsigned.apk
-          "$APKSIGNER" verify --verbose dist-apks/MapsNavigator-v1.0.0-release-signed.apk | head -n 6
+            /tmp/aligned-release.apk
+
+          rm -f /tmp/ci-ephemeral.keystore /tmp/aligned-release.apk
+          "$APKSIGNER" verify dist-apks/MapsNavigator-v1.0.0-release-signed.apk
 
           (cd dist-apks && sha256sum *.apk > SHA256SUMS.txt)
 
@@ -139,7 +158,8 @@ jobs:
               SIZE_HUMAN=$(ls -lh "$apk" | awk '{print $5}')
               SHA=$(sha256sum "$apk" | awk '{print $1}')
               echo "- **$apk**: $SIZE_HUMAN ($SIZE_BYTES bytes) | SHA-256: \`$SHA\`"
-              "$AAPT2" dump badging "$apk" | head -n 8 | sed 's/^/  > /'
+              "$AAPT2" dump badging "$apk" > /tmp/badging.txt
+              head -n 8 /tmp/badging.txt | sed 's/^/  > /'
             done
           } | tee -a /tmp/ci-summary.txt
 
