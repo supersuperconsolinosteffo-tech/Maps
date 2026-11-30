@@ -163,27 +163,6 @@ jobs:
             done
           } | tee -a /tmp/ci-summary.txt
 
-      - name: Upload Debug APK Artifact
-        id: upload_debug
-        uses: actions/upload-artifact@v7
-        with:
-          name: maps-debug-apk
-          path: dist-apks/MapsNavigator-v1.0.0-debug.apk
-          if-no-files-found: error
-          retention-days: 30
-
-      - name: Upload Release APK Artifacts (Signed & Unsigned)
-        id: upload_release
-        uses: actions/upload-artifact@v7
-        with:
-          name: maps-release-apk
-          path: |
-            dist-apks/MapsNavigator-v1.0.0-release-signed.apk
-            dist-apks/MapsNavigator-v1.0.0-release-unsigned.apk
-            dist-apks/SHA256SUMS.txt
-          if-no-files-found: error
-          retention-days: 30
-
       - name: Publish APKs to GitHub Release (v1.0.0)
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
@@ -192,7 +171,7 @@ jobs:
           TAG="v1.0.0"
           NOTES_FILE=/tmp/release-notes.md
           cat << EOF > "$NOTES_FILE"
-          ## MapsNavigator v1.0.0 — Android GPS Turn-by-Turn Navigation
+          ## MapsNavigator v1.0.0 — Android GPS Turn-by-Turn Navigation (Adaptive Rerouting)
 
           Built from commit \`${{ github.sha }}\` on branch \`${{ github.ref_name }}\` (Gradle 8.13, AGP 8.13.2, Kotlin 2.2.21, Android SDK 36, MapLibre Native 13.6.1).
 
@@ -217,8 +196,32 @@ jobs:
               --notes-file "$NOTES_FILE"
           fi
 
+      - name: Upload Debug APK Artifact
+        id: upload_debug
+        continue-on-error: true
+        uses: actions/upload-artifact@v7
+        with:
+          name: maps-debug-apk
+          path: dist-apks/MapsNavigator-v1.0.0-debug.apk
+          if-no-files-found: error
+          retention-days: 5
+
+      - name: Upload Release APK Artifacts (Signed & Unsigned)
+        id: upload_release
+        continue-on-error: true
+        uses: actions/upload-artifact@v7
+        with:
+          name: maps-release-apk
+          path: |
+            dist-apks/MapsNavigator-v1.0.0-release-signed.apk
+            dist-apks/MapsNavigator-v1.0.0-release-unsigned.apk
+            dist-apks/SHA256SUMS.txt
+          if-no-files-found: error
+          retention-days: 5
+
       - name: Upload Unit Test, Lint & R8 Mapping Reports
         if: always()
+        continue-on-error: true
         uses: actions/upload-artifact@v7
         with:
           name: build-reports-and-mappings
@@ -227,7 +230,7 @@ jobs:
             app/build/test-results/**
             app/build/outputs/mapping/**
           if-no-files-found: ignore
-          retention-days: 14
+          retention-days: 5
 
       - name: Publish Build Summary & Diagnostics
         if: always()
@@ -395,6 +398,7 @@ jobs:
 
       - name: Upload Emulator Validation Artifacts
         if: always()
+        continue-on-error: true
         uses: actions/upload-artifact@v7
         with:
           name: device-validation-results
@@ -403,7 +407,7 @@ jobs:
             app/build/reports/androidTests/**
             app/build/outputs/androidTest-results/**
           if-no-files-found: ignore
-          retention-days: 14
+          retention-days: 5
 
       - name: Publish Emulator Validation Summary
         if: always()
