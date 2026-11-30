@@ -2,7 +2,7 @@ package com.maps.navigator.navigation
 
 import com.maps.navigator.core.AppConfig
 import com.maps.navigator.core.AppResult
-import com.maps.navigator.core.HttpResponseData
+import com.maps.navigator.core.HttpResponse
 import com.maps.navigator.core.HttpTransport
 import com.maps.navigator.location.LocationData
 import com.maps.navigator.routing.OsrmRoutingClient
@@ -581,21 +581,21 @@ class AdaptiveReroutingTest {
         val fakeTransport = object : HttpTransport {
             override suspend fun get(
                 url: String,
+                headers: Map<String, String>,
                 connectTimeoutMs: Int,
-                readTimeoutMs: Int,
-                headers: Map<String, String>
-            ): AppResult<HttpResponseData> {
+                readTimeoutMs: Int
+            ): AppResult<HttpResponse> {
                 recordedUrls.add(url)
                 return if (url.contains("bearings=")) {
                     // Forward Westbound cone into dead-end has no route
                     AppResult.Success(
-                        HttpResponseData(
+                        HttpResponse(
                             statusCode = 400,
                             body = """{"code":"NoRoute","message":"Impossible forward route from cul-de-sac"}"""
                         )
                     )
                 } else {
-                    AppResult.Success(HttpResponseData(statusCode = 200, body = validFallbackJson))
+                    AppResult.Success(HttpResponse(statusCode = 200, body = validFallbackJson))
                 }
             }
         }
