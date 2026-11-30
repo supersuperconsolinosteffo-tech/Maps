@@ -62,4 +62,17 @@ data class LocationData(
 ) {
     val point: GeoPoint
         get() = GeoPoint(latitude, longitude)
+
+    val effectiveSpeedKmh: Double
+        get() = maxOf(smoothedSpeedKmh, rawSpeedKmh)
+
+    /**
+     * Returns `true` only when the GPS sample carries a valid bearing AND the vehicle
+     * is moving fast enough for GNSS / displacement heading to be physically reliable.
+     */
+    fun hasReliableMovingBearing(minSpeedKmh: Double): Boolean {
+        return hasReliableBearing &&
+            bearingDegrees.isFinite() &&
+            effectiveSpeedKmh >= minSpeedKmh
+    }
 }

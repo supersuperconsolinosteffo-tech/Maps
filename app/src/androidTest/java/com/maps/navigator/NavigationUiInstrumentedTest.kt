@@ -20,6 +20,7 @@ import com.maps.navigator.location.LocationData
 import com.maps.navigator.location.LocationTrackingMode
 import com.maps.navigator.navigation.NavigationEngine
 import com.maps.navigator.navigation.SessionMode
+import com.maps.navigator.routing.RoutingRequestOptions
 import com.maps.navigator.search.SearchResult
 import com.maps.navigator.service.NavigationLocationService
 import com.maps.navigator.util.GeoPoint
@@ -218,19 +219,20 @@ class NavigationUiInstrumentedTest {
         composeTestRule.onNodeWithText("🔊 Audio attivo").assertIsDisplayed()
         Log.i(TAG, "[DEVICE_CHECK] voice_mute_toggle=PASS")
 
-        // 7. Verify off-route mathematical deviation detection (3 consecutive fixes > 35m away)
-        val activeStart = container.navigationEngine.state.value.activeRoute?.geometry?.first() ?: origin
-        val offRoutePoint = GeoPoint(activeStart.latitude - 0.010, activeStart.longitude - 0.010) // >1 km off-route
+        // 7. Verify heading-aware off-route deviation & adaptive forward rerouting
+        val initialRouteId = container.navigationEngine.state.value.activeRoute?.id
+        val offRoutePoint = GeoPoint(44.4962, 11.3355) // Parallel road West of Piazza Maggiore heading North (0°)
         var deviationEvent: NavigationEngine.EngineEvent = NavigationEngine.EngineEvent.None
+        var latestOffRouteSample: LocationData? = null
         val baseElapsed = SystemClock.elapsedRealtime()
         for (tick in 1..3) {
             val sample = LocationData(
-                latitude = offRoutePoint.latitude,
+                latitude = offRoutePoint.latitude + tick * 0.0002,
                 longitude = offRoutePoint.longitude,
                 accuracyMeters = 6f,
-                rawSpeedKmh = 36.0,
-                smoothedSpeedKmh = 36.0,
-                bearingDegrees = 90f,
+                rawSpeedKmh = 38.0,
+                smoothedSpeedKmh = 38.0,
+                bearingDegrees = 0f,
                 hasReliableBearing = true,
                 altitudeMeters = 54.0,
                 timestampMillis = System.currentTimeMillis(),
@@ -238,6 +240,7 @@ class NavigationUiInstrumentedTest {
                 provider = "gps",
                 isSuitableForDeviationCheck = true
             )
+            latestOffRouteSample = sample
             val ev = container.navigationEngine.onLocationUpdated(sample)
             if (ev is NavigationEngine.EngineEvent.RerouteRequested) {
                 deviationEvent = ev
@@ -248,7 +251,46 @@ class NavigationUiInstrumentedTest {
             "Expected RerouteRequested after 3 consecutive off-route GPS fixes",
             deviationEvent is NavigationEngine.EngineEvent.RerouteRequested
         )
-        Log.i(TAG, "[DEVICE_CHECK] route_deviation_detection=PASS event=$deviationEvent")
+        val rerouteReq = deviationEvent as NavigationEngine.EngineEvent.RerouteRequested
+        assertEquals(0f, rerouteReq.originBearingDegrees ?: -1f, 1f)
+
+        val rerouteOutcome = runBlocking {
+            container.routingProvider.calculateRoutes(
+                origin = rerouteReq.origin,
+                destination = rerouteReq.destination.point,
+                options = RoutingRequestOptions(
+                    maxAlternatives = 3,
+                    originBearingDegrees = rerouteReq.originBearingDegrees,
+                    bearingToleranceDegrees = 75,
+                    allowUnconstrainedFallback = true,
+                    expectedRemainingDistanceMeters = rerouteReq.expectedRemainingDistanceMeters,
+                    expectedRemainingDurationSeconds = rerouteReq.expectedRemainingDurationSeconds
+                )
+            )
+        }
+        assertTrue("Expected adaptive rerouting success, got $rerouteOutcome", rerouteOutcome is AppResult.Success)
+        val rerouteAlts = (rerouteOutcome as AppResult.Success).data
+        var rerouteApplied = false
+        composeTestRule.runOnIdle {
+            rerouteApplied = container.navigationEngine.onRerouteSucceeded(
+                sequenceId = rerouteReq.sequenceId,
+                newAlternatives = rerouteAlts,
+                latestLocation = latestOffRouteSample
+            )
+            container.voiceGuidanceManager.onRerouteCompleted()
+        }
+        composeTestRule.waitForIdle()
+        assertTrue("Expected adaptive reroute to install new active route", rerouteApplied)
+        assertFalse(container.navigationEngine.state.value.isRerouting)
+        val adaptedRoute = container.navigationEngine.state.value.activeRoute
+        assertNotNull(adaptedRoute)
+        assertTrue(adaptedRoute!!.id != initialRouteId)
+        val adaptedProgress = container.navigationEngine.state.value.progress
+        assertNotNull(adaptedProgress)
+        Log.i(
+            TAG,
+            "[DEVICE_CHECK] adaptive_rerouting=PASS newRouteId=${adaptedRoute.id} nextManeuver=${adaptedProgress!!.upcomingInstruction.type} road=${adaptedProgress.currentRoadName} remainingMeters=${adaptedProgress.remainingDistanceMeters}"
+        )
 
         // 8. Tap "Termina" -> verify clean shutdown, service stop, GPS idle, KeepScreenOn cleared
         composeTestRule.onNodeWithText("Termina").performClick()

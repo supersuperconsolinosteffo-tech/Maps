@@ -44,11 +44,19 @@ data class AppConfig(
     val secondaryManeuverApproachWindowMeters: Double = 350.0,
     val arrivalThresholdMeters: Double = 18.0,
 
-    // Route deviation & automatic rerouting
+    // Route deviation & adaptive rerouting
     val deviationThresholdMeters: Double = 35.0,
     val deviationMaxAccuracyMeters: Float = 25.0f,
     val deviationConsecutiveCount: Int = 3,
-    val rerouteCooldownMs: Long = 9_000L,
+    val rerouteCooldownMs: Long = 6_000L,
+    val minReliableHeadingSpeedKmh: Double = 5.0,
+    val wrongWayAngleThresholdDegrees: Float = 135.0f,
+    val wrongWayConsecutiveCount: Int = 3,
+    val rerouteMaxAlternatives: Int = 3,
+    val rerouteBearingToleranceDegrees: Int = 75,
+    val rerouteInFlightSupersedeMs: Long = 4_000L,
+    val rerouteSupersedeDistanceMeters: Double = 80.0,
+    val routeSwitchHysteresisSeconds: Double = 18.0,
 
     // Voice guidance nominal thresholds (meters)
     val voiceFarThresholdMeters: Double = 500.0,

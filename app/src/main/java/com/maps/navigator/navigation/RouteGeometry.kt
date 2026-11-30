@@ -2,6 +2,7 @@ package com.maps.navigator.navigation
 
 import com.maps.navigator.util.GeoPoint
 import com.maps.navigator.util.GeoUtils
+import kotlin.math.abs
 import kotlin.math.max
 import kotlin.math.min
 
@@ -52,6 +53,74 @@ class RouteGeometry(
         if (points.isEmpty()) return 0.0
         val idx = vertexIndex.coerceIn(0, points.lastIndex)
         return cumulativeVertexMeters[idx]
+    }
+
+    fun segmentBearingAt(segmentIndex: Int): Float {
+        if (segmentCount == 0) return 0f
+        return segmentBearings[segmentIndex.coerceIn(0, segmentCount - 1)]
+    }
+
+    /**
+     * Interpolates the geographic coordinate at [distanceAlongMeters] along the polyline
+     * in O(log N) time via binary search over precomputed cumulative vertex distances.
+     */
+    fun pointAtDistanceMeters(distanceAlongMeters: Double): GeoPoint {
+        if (points.isEmpty()) return GeoPoint(0.0, 0.0)
+        if (points.size == 1 || totalLengthMeters <= 0.0) return points.first()
+
+        val clamped = distanceAlongMeters.coerceIn(0.0, totalLengthMeters)
+        if (clamped <= 0.0) return points.first()
+        if (clamped >= totalLengthMeters) return points.last()
+
+        val searchIdx = cumulativeVertexMeters.binarySearch(clamped)
+        if (searchIdx >= 0) {
+            return points[searchIdx.coerceIn(0, points.lastIndex)]
+        }
+
+        val insertionPoint = -searchIdx - 1
+        val segIdx = (insertionPoint - 1).coerceIn(0, segmentCount - 1)
+        val segStartMeters = cumulativeVertexMeters[segIdx]
+        val segEndMeters = cumulativeVertexMeters[segIdx + 1]
+        val segSpan = (segEndMeters - segStartMeters).coerceAtLeast(1e-6)
+        val t = ((clamped - segStartMeters) / segSpan).coerceIn(0.0, 1.0)
+
+        val a = points[segIdx]
+        val b = points[segIdx + 1]
+        val dLat = b.latitude - a.latitude
+        val dLon = GeoUtils.deltaLongitudeDegrees(a.longitude, b.longitude)
+        return GeoPoint(
+            latitude = a.latitude + t * dLat,
+            longitude = GeoUtils.normalizeLongitude(a.longitude + t * dLon)
+        )
+    }
+
+    /**
+     * Returns the directed road segment bearing at [distanceAlongMeters] along the polyline.
+     */
+    fun bearingAtDistanceMeters(distanceAlongMeters: Double): Float {
+        if (segmentCount == 0) return 0f
+        val clamped = distanceAlongMeters.coerceIn(0.0, totalLengthMeters)
+        val searchIdx = cumulativeVertexMeters.binarySearch(clamped)
+        val segIdx = if (searchIdx >= 0) {
+            searchIdx.coerceIn(0, segmentCount - 1)
+        } else {
+            (-searchIdx - 2).coerceIn(0, segmentCount - 1)
+        }
+        return segmentBearings[segIdx]
+    }
+
+    /**
+     * Computes the initial forward departure azimuth over the first [lookaheadMeters]
+     * of the polyline (filtering out sub-meter vertex noise at the origin).
+     */
+    fun initialBearingOverMeters(lookaheadMeters: Double = 35.0): Float {
+        if (points.size < 2) return 0f
+        if (totalLengthMeters < 1.0) {
+            return GeoUtils.initialBearingDegrees(points.first(), points.last())
+        }
+        val targetDist = lookaheadMeters.coerceIn(1.0, totalLengthMeters)
+        val targetPt = pointAtDistanceMeters(targetDist)
+        return GeoUtils.initialBearingDegrees(points.first(), targetPt)
     }
 
     /**
@@ -133,12 +202,17 @@ class RouteGeometry(
             ) ?: continue
 
             val segBearing = segmentBearings[segIdx]
-            // Mild heading tie-breaker at intersections when two segments cross
+            // Heading tie-breaker at intersections and divided dual-carriageways
             val headingPenalty = if (vehicleBearingDegrees != null && proj.segmentLengthMeters > 2.0) {
-                val angleDiff = kotlin.math.abs(
-                    GeoUtils.shortestAngleDeltaDegrees(vehicleBearingDegrees, segBearing)
-                )
-                if (angleDiff > 120f) 14.0 else (angleDiff / 180.0) * 4.0
+                var angleDiff = abs(GeoUtils.shortestAngleDeltaDegrees(vehicleBearingDegrees, segBearing))
+                // Smooth corner transition when right at the end of a segment entering a turn
+                if (proj.parameterT > 0.85 && segIdx + 1 < segmentCount) {
+                    val nextDiff = abs(
+                        GeoUtils.shortestAngleDeltaDegrees(vehicleBearingDegrees, segmentBearings[segIdx + 1])
+                    )
+                    angleDiff = min(angleDiff, nextDiff)
+                }
+                if (angleDiff > 125f) 18.0 else (angleDiff / 180.0) * 4.5
             } else {
                 0.0
             }

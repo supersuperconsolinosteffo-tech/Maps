@@ -20,6 +20,7 @@ import com.maps.navigator.navigation.NavigationEngine
 import com.maps.navigator.navigation.NavigationState
 import com.maps.navigator.navigation.SessionMode
 import com.maps.navigator.routing.RoutingProvider
+import com.maps.navigator.routing.RoutingRequestOptions
 import com.maps.navigator.search.SearchRepository
 import com.maps.navigator.search.SearchResult
 import com.maps.navigator.service.NavigationLocationService
@@ -208,13 +209,24 @@ class NavigationViewModel(
                     val progress = updatedNav.progress
 
                     if (progress != null) {
-                        voiceGuidanceManager.onProgressUpdated(progress, location.smoothedSpeedKmh)
-                        refreshSpeedLimitIfRoadChanged(location.point, progress.currentStepIndex, progress.currentRoadName, progress.currentStepMaxSpeedKmh)
+                        // Do not keep announcing instructions belonging to an abandoned route
+                        // while off-route or while an adaptive reroute is in flight.
+                        val isOnActiveCorridor = !updatedNav.isRerouting &&
+                            progress.distanceFromRouteMeters <= configState.value.deviationThresholdMeters * 1.35
+                        if (isOnActiveCorridor) {
+                            voiceGuidanceManager.onProgressUpdated(progress, location.smoothedSpeedKmh)
+                        }
+                        refreshSpeedLimitIfRoadChanged(
+                            location.point,
+                            progress.currentStepIndex,
+                            progress.currentRoadName,
+                            progress.currentStepMaxSpeedKmh
+                        )
                     }
 
                     when (event) {
                         is NavigationEngine.EngineEvent.RerouteRequested -> {
-                            triggerAutomaticReroute(event.sequenceId, event.origin, event.destination)
+                            triggerAutomaticReroute(event)
                         }
                         is NavigationEngine.EngineEvent.Arrived -> {
                             NavigationLocationService.stop(appContext)
@@ -390,21 +402,35 @@ class NavigationViewModel(
         )
 
         routeCalculationJob = viewModelScope.launch {
+            val cfg = configState.value
+            val currentLoc = locationRepository.currentLocation.value
+            val movingBearing = currentLoc?.bearingDegrees?.takeIf {
+                currentLoc.hasReliableMovingBearing(cfg.minReliableHeadingSpeedKmh)
+            }
+            val options = RoutingRequestOptions(
+                maxAlternatives = cfg.maxAlternativesRequested,
+                originBearingDegrees = movingBearing,
+                bearingToleranceDegrees = cfg.rerouteBearingToleranceDegrees,
+                allowUnconstrainedFallback = true
+            )
+
             val result = withContext(dispatchers.io) {
                 routingProvider.calculateRoutes(
                     origin = origin,
                     destination = destination.point,
-                    maxAlternatives = configState.value.maxAlternativesRequested
+                    options = options
                 )
             }
             if (requestId != routeRequestCounter.get()) return@launch
 
             when (result) {
                 is AppResult.Success -> {
+                    val latestLoc = locationRepository.currentLocation.value
                     navigationEngine.setRoutePreview(
                         destination = destination,
                         alternatives = result.data,
-                        initialOrigin = origin
+                        initialOrigin = origin,
+                        initialLocation = latestLoc
                     )
                     localState.value = localState.value.copy(
                         isCalculatingRoute = false,
@@ -497,39 +523,67 @@ class NavigationViewModel(
     }
 
     private fun triggerAutomaticReroute(
-        sequenceId: Long,
-        origin: GeoPoint,
-        destination: SearchResult
+        event: NavigationEngine.EngineEvent.RerouteRequested
     ) {
         activeRerouteJob?.cancel()
-        voiceGuidanceManager.announceRerouting()
+        voiceGuidanceManager.onReroutingStarted()
 
         activeRerouteJob = viewModelScope.launch {
+            val cfg = configState.value
+            val freshLoc = locationRepository.currentLocation.value
+                ?.takeIf { it.isSuitableForDeviationCheck && it.point.isValid }
+
+            val requestOrigin = freshLoc?.point ?: event.origin
+            val requestBearing = if (freshLoc != null) {
+                freshLoc.bearingDegrees.takeIf {
+                    freshLoc.hasReliableMovingBearing(cfg.minReliableHeadingSpeedKmh)
+                } ?: event.originBearingDegrees
+            } else {
+                event.originBearingDegrees
+            }
+
+            val options = RoutingRequestOptions(
+                maxAlternatives = cfg.rerouteMaxAlternatives,
+                originBearingDegrees = requestBearing,
+                bearingToleranceDegrees = cfg.rerouteBearingToleranceDegrees,
+                allowUnconstrainedFallback = true,
+                expectedRemainingDistanceMeters = event.expectedRemainingDistanceMeters,
+                expectedRemainingDurationSeconds = event.expectedRemainingDurationSeconds
+            )
+
             val result = withContext(dispatchers.io) {
                 routingProvider.calculateRoutes(
-                    origin = origin,
-                    destination = destination.point,
-                    maxAlternatives = 0
+                    origin = requestOrigin,
+                    destination = event.destination.point,
+                    options = options
                 )
             }
 
             when (result) {
                 is AppResult.Success -> {
-                    val latestLoc = locationRepository.currentLocation.value
-                    val applied = navigationEngine.onRerouteSucceeded(
-                        sequenceId = sequenceId,
-                        newAlternatives = result.data,
-                        latestLocation = latestLoc
-                    )
+                    val latestLoc = locationRepository.currentLocation.value ?: freshLoc
+                    val applied = withContext(dispatchers.default) {
+                        navigationEngine.onRerouteSucceeded(
+                            sequenceId = event.sequenceId,
+                            newAlternatives = result.data,
+                            latestLocation = latestLoc
+                        )
+                    }
                     if (applied) {
                         lastSpeedLimitStepKey = null
-                        voiceGuidanceManager.onRouteChanged()
+                        voiceGuidanceManager.onRerouteCompleted()
+                        navigationEngine.state.value.progress?.let { prog ->
+                            voiceGuidanceManager.onProgressUpdated(
+                                progress = prog,
+                                speedKmh = latestLoc?.smoothedSpeedKmh ?: event.speedKmh
+                            )
+                        }
                         mapController.recenter()
                     }
                 }
                 is AppResult.Error -> {
                     navigationEngine.onRerouteFailed(
-                        sequenceId = sequenceId,
+                        sequenceId = event.sequenceId,
                         userMessage = "Impossibile ricalcolare il percorso. Mantengo l'ultimo percorso valido."
                     )
                 }

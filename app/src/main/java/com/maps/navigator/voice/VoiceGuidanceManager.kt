@@ -271,9 +271,42 @@ class VoiceGuidanceManager(
         return next
     }
 
+    private var lastRerouteAnnouncementAtMs: Long = 0L
+
     fun onRouteChanged() {
         scheduler.reset()
         runCatching { tts?.stop() }
+    }
+
+    /**
+     * Immediately halts any pending spoken instruction from the abandoned route and
+     * announces recalculation at most once per cooldown window.
+     */
+    fun onReroutingStarted() {
+        scheduler.reset()
+        if (_isMuted.value) {
+            runCatching { tts?.stop() }
+            return
+        }
+        val now = System.currentTimeMillis()
+        if (now - lastRerouteAnnouncementAtMs >= REROUTE_SPEECH_COOLDOWN_MS) {
+            lastRerouteAnnouncementAtMs = now
+            speakInternal(
+                text = "Ricalcolo del percorso.",
+                utteranceId = "reroute_${now / REROUTE_SPEECH_COOLDOWN_MS}",
+                flushQueue = true
+            )
+        } else {
+            runCatching { tts?.stop() }
+        }
+    }
+
+    /**
+     * Resets announcement deduplication for the newly installed route without clipping
+     * the in-progress recalculation notice unless an urgent near turn immediately flushes it.
+     */
+    fun onRerouteCompleted() {
+        scheduler.reset()
     }
 
     fun onProgressUpdated(progress: RouteProgressSnapshot, speedKmh: Double) {
@@ -287,8 +320,7 @@ class VoiceGuidanceManager(
     }
 
     fun announceRerouting() {
-        if (_isMuted.value) return
-        speakInternal("Ricalcolo del percorso.", "reroute_${System.currentTimeMillis() / 5000L}", flushQueue = true)
+        onReroutingStarted()
     }
 
     private fun speakInternal(text: String, utteranceId: String, flushQueue: Boolean) {
@@ -318,5 +350,9 @@ class VoiceGuidanceManager(
         }
         tts = null
         _availability.value = VoiceEngineAvailability.INITIALIZING
+    }
+
+    companion object {
+        private const val REROUTE_SPEECH_COOLDOWN_MS = 8_000L
     }
 }

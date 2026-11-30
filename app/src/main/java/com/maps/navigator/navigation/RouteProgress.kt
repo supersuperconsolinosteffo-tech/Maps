@@ -3,7 +3,10 @@ package com.maps.navigator.navigation
 import com.maps.navigator.core.AppConfig
 import com.maps.navigator.routing.Route
 import com.maps.navigator.util.GeoPoint
+import com.maps.navigator.util.GeoUtils
+import kotlin.math.abs
 import kotlin.math.max
+import kotlin.math.min
 
 /**
  * Immutable snapshot of vehicle progress along the active [Route].
@@ -22,7 +25,9 @@ data class RouteProgressSnapshot(
     val currentStepMaxSpeedKmh: Int?,
     val snappedPosition: GeoPoint,
     val distanceFromRouteMeters: Double,
-    val hasArrived: Boolean
+    val hasArrived: Boolean,
+    val snappedSegmentBearingDegrees: Float = 0f,
+    val routeHeadingDiscrepancyDegrees: Float? = null
 )
 
 /**
@@ -30,8 +35,9 @@ data class RouteProgressSnapshot(
  *
  * Maps live GPS coordinates onto [RouteGeometry], identifies the active driving leg
  * segment and upcoming maneuver (`step[i + 1]`), anticipates closely-spaced micro-turns
- * (`step[i + 2]`), and guarantees that GPS jitter never causes progress to regress to
- * an already completed maneuver.
+ * (`step[i + 2]`), surfaces a genuine U-turn instruction when a newly selected route
+ * requires reversing direction on an undivided road, and guarantees that GPS jitter
+ * never causes progress to regress to an already completed maneuver.
  */
 class RouteProgressTracker(
     val route: Route,
@@ -42,6 +48,17 @@ class RouteProgressTracker(
 
     private val stepStartMeters: DoubleArray = DoubleArray(route.steps.size) { idx ->
         geometry.cumulativeMetersAtVertex(route.steps[idx].geometryStartIndex)
+    }
+
+    private val initialDepartureBearingDegrees: Float = run {
+        val step0EndIdx = route.steps.firstOrNull()?.geometryEndIndex ?: geometry.points.lastIndex
+        val step0Span = geometry.cumulativeMetersAtVertex(step0EndIdx)
+        val lookahead = if (step0Span >= 10.0) {
+            step0Span.coerceIn(10.0, 45.0)
+        } else {
+            min(35.0, geometry.totalLengthMeters)
+        }
+        geometry.initialBearingOverMeters(lookahead)
     }
 
     private var monotonicSegmentIndex: Int = 0
@@ -55,7 +72,9 @@ class RouteProgressTracker(
             stepIndex = 0,
             progressedMeters = 0.0,
             snappedPoint = origin,
-            distanceFromRoute = 0.0
+            distanceFromRoute = 0.0,
+            snappedSegmentBearing = geometry.segmentBearingAt(0),
+            vehicleBearingDegrees = null
         )
     }
 
@@ -79,14 +98,24 @@ class RouteProgressTracker(
             stepIndex = monotonicStepIndex,
             progressedMeters = maxProgressedMeters,
             snappedPoint = point,
-            distanceFromRoute = Double.POSITIVE_INFINITY
+            distanceFromRoute = Double.POSITIVE_INFINITY,
+            snappedSegmentBearing = geometry.segmentBearingAt(monotonicSegmentIndex),
+            vehicleBearingDegrees = bearingDegrees
         )
 
         val trueMinDist = geometry.minimumDistanceMeters(point, snap.segmentIndex)
 
-        // Only advance monotonic progress if within 60 m of the route (prevents wild off-route
-        // excursions from falsely marking later maneuvers as completed)
-        if (snap.distanceFromRouteMeters <= MAX_SNAP_LOCK_DISTANCE_METERS) {
+        // Check whether the vehicle is currently travelling opposite to the initial segment
+        // (e.g. before completing a genuinely necessary U-turn on an undivided street).
+        // Do not falsely advance along-route progress while moving opposite to the segment.
+        val snapHeadingDiff = if (bearingDegrees != null && bearingDegrees.isFinite()) {
+            abs(GeoUtils.shortestAngleDeltaDegrees(bearingDegrees, snap.segmentBearingDegrees))
+        } else {
+            0f
+        }
+
+        // Only advance monotonic progress if within 60 m of the route and not moving opposite
+        if (snap.distanceFromRouteMeters <= MAX_SNAP_LOCK_DISTANCE_METERS && snapHeadingDiff < 135f) {
             if (snap.segmentIndex > monotonicSegmentIndex) {
                 monotonicSegmentIndex = snap.segmentIndex
             }
@@ -104,7 +133,9 @@ class RouteProgressTracker(
             stepIndex = monotonicStepIndex,
             progressedMeters = maxProgressedMeters,
             snappedPoint = snap.projectedPoint,
-            distanceFromRoute = trueMinDist
+            distanceFromRoute = trueMinDist,
+            snappedSegmentBearing = snap.segmentBearingDegrees,
+            vehicleBearingDegrees = bearingDegrees
         )
     }
 
@@ -117,8 +148,11 @@ class RouteProgressTracker(
         var active = monotonicStepIndex
         for (idx in monotonicStepIndex until route.steps.lastIndex) {
             val nextManeuverAt = stepStartMeters[idx + 1]
-            // Advance past maneuver once within 8 m past or beyond its vertex
-            if (progressedMeters >= nextManeuverAt - MANEUVER_COMPLETION_TOLERANCE_METERS) {
+            val stepSpan = (nextManeuverAt - stepStartMeters[idx]).coerceAtLeast(0.0)
+            // Scale completion tolerance on very short initial steps after rerouting so
+            // an immediate upcoming turn 10 m ahead is never skipped at progressedMeters = 0.
+            val tolerance = min(MANEUVER_COMPLETION_TOLERANCE_METERS, stepSpan * 0.35)
+            if (progressedMeters >= nextManeuverAt - tolerance) {
                 active = idx + 1
             } else {
                 break
@@ -132,7 +166,9 @@ class RouteProgressTracker(
         stepIndex: Int,
         progressedMeters: Double,
         snappedPoint: GeoPoint,
-        distanceFromRoute: Double
+        distanceFromRoute: Double,
+        snappedSegmentBearing: Float,
+        vehicleBearingDegrees: Float?
     ): RouteProgressSnapshot {
         val totalPolyMeters = geometry.totalLengthMeters.coerceAtLeast(1.0)
         val scaleFactor = if (route.totalDistanceMeters > 0.0) {
@@ -156,7 +192,7 @@ class RouteProgressTracker(
         } else {
             clampedStepIdx
         }
-        val upcomingInstruction = instructions.getOrElse(upcomingIdx) {
+        val nominalUpcomingInstruction = instructions.getOrElse(upcomingIdx) {
             NavigationInstruction(
                 maneuverId = "${route.id}_arrive",
                 stepIndex = 0,
@@ -172,41 +208,130 @@ class RouteProgressTracker(
         } else {
             geometry.totalLengthMeters
         }
-        val distanceToNextManeuver = max(0.0, (maneuverPolyMeters - progressedMeters) * scaleFactor)
+        val nominalDistToNext = max(0.0, (maneuverPolyMeters - progressedMeters) * scaleFactor)
 
-        // Secondary ("Then ...") maneuver anticipation when turns are closely spaced
-        val (secondaryInstr, secondaryGap) = resolveSecondaryManeuver(
-            upcomingIdx = upcomingIdx,
-            distanceToPrimaryMeters = distanceToNextManeuver
+        val currentStep = steps.getOrNull(clampedStepIdx)
+        val currentRoadLabel = currentStep?.displayRoadLabel.orEmpty()
+        val hasArrived = remainingMeters <= config.arrivalThresholdMeters &&
+            (nominalUpcomingInstruction.type == ManeuverType.ARRIVE ||
+                nominalUpcomingInstruction.type == ManeuverType.ARRIVE_LEFT ||
+                nominalUpcomingInstruction.type == ManeuverType.ARRIVE_RIGHT) &&
+            progressedMeters >= (geometry.totalLengthMeters - config.arrivalThresholdMeters * 1.5).coerceAtLeast(0.0)
+
+        val headingDiscrepancy = computeCornerAwareHeadingDiscrepancy(
+            vehicleBearing = vehicleBearingDegrees,
+            segmentIndex = segmentIndex,
+            snappedSegmentBearing = snappedSegmentBearing,
+            progressedMeters = progressedMeters
         )
+
+        // When a newly installed route genuinely departs opposite to the vehicle's current
+        // direction of travel on an undivided street (where OSRM emits `depart` in reverse
+        // rather than an explicit `uturn` step), surface an immediate U-turn instruction
+        // until the vehicle aligns with the route's departure bearing.
+        val requiresImmediateReversalInstruction = !hasArrived &&
+            clampedStepIdx == 0 &&
+            progressedMeters < INITIAL_REVERSAL_WINDOW_METERS &&
+            distanceFromRoute <= MAX_SNAP_LOCK_DISTANCE_METERS &&
+            vehicleBearingDegrees != null &&
+            vehicleBearingDegrees.isFinite() &&
+            geometry.totalLengthMeters >= 20.0 &&
+            nominalUpcomingInstruction.type != ManeuverType.U_TURN_LEFT &&
+            nominalUpcomingInstruction.type != ManeuverType.U_TURN_RIGHT &&
+            abs(GeoUtils.shortestAngleDeltaDegrees(vehicleBearingDegrees, initialDepartureBearingDegrees)) >= 135f
+
+        val effectiveUpcomingInstruction: NavigationInstruction
+        val effectiveDistanceToManeuver: Double
+        val secondaryInstr: NavigationInstruction?
+        val secondaryGap: Double?
+
+        if (requiresImmediateReversalInstruction) {
+            effectiveUpcomingInstruction = NavigationInstruction(
+                maneuverId = "${route.id}_step_0_reversal_uturn",
+                stepIndex = 0,
+                type = ManeuverType.U_TURN_LEFT,
+                primaryText = "Inversione a U",
+                secondaryShortText = "Poi inversione a U",
+                streetName = currentRoadLabel,
+                stepDistanceMeters = currentStep?.distanceMeters ?: 0.0
+            )
+            effectiveDistanceToManeuver = 0.0
+            if (!nominalUpcomingInstruction.isTrivialContinuation &&
+                nominalDistToNext <= config.secondaryManeuverMaxStepMeters
+            ) {
+                secondaryInstr = nominalUpcomingInstruction
+                secondaryGap = nominalDistToNext
+            } else {
+                secondaryInstr = null
+                secondaryGap = null
+            }
+        } else {
+            effectiveUpcomingInstruction = nominalUpcomingInstruction
+            effectiveDistanceToManeuver = nominalDistToNext
+            val resolvedSecondary = resolveSecondaryManeuver(
+                upcomingIdx = upcomingIdx,
+                distanceToPrimaryMeters = nominalDistToNext
+            )
+            secondaryInstr = resolvedSecondary.first
+            secondaryGap = resolvedSecondary.second
+        }
 
         val remainingDuration = computeRemainingDurationSeconds(
             drivingStepIndex = clampedStepIdx,
             progressedPolyMeters = progressedMeters
         )
 
-        val currentStep = steps.getOrNull(clampedStepIdx)
-        val hasArrived = remainingMeters <= config.arrivalThresholdMeters &&
-            (upcomingInstruction.type == ManeuverType.ARRIVE ||
-                upcomingInstruction.type == ManeuverType.ARRIVE_LEFT ||
-                upcomingInstruction.type == ManeuverType.ARRIVE_RIGHT)
-
         return RouteProgressSnapshot(
             currentSegmentIndex = segmentIndex,
             currentStepIndex = clampedStepIdx,
-            upcomingInstruction = upcomingInstruction,
+            upcomingInstruction = effectiveUpcomingInstruction,
             secondaryInstruction = secondaryInstr,
             secondaryInstructionDistanceMeters = secondaryGap,
-            distanceToNextManeuverMeters = if (hasArrived) 0.0 else distanceToNextManeuver,
+            distanceToNextManeuverMeters = if (hasArrived) 0.0 else effectiveDistanceToManeuver,
             progressedDistanceMeters = scaledProgressed,
             remainingDistanceMeters = if (hasArrived) 0.0 else remainingMeters,
             remainingDurationSeconds = if (hasArrived) 0.0 else remainingDuration,
-            currentRoadName = currentStep?.displayRoadLabel.orEmpty(),
+            currentRoadName = currentRoadLabel,
             currentStepMaxSpeedKmh = currentStep?.maxSpeedKmh,
             snappedPosition = snappedPoint,
             distanceFromRouteMeters = distanceFromRoute,
-            hasArrived = hasArrived
+            hasArrived = hasArrived,
+            snappedSegmentBearingDegrees = snappedSegmentBearing,
+            routeHeadingDiscrepancyDegrees = headingDiscrepancy
         )
+    }
+
+    private fun computeCornerAwareHeadingDiscrepancy(
+        vehicleBearing: Float?,
+        segmentIndex: Int,
+        snappedSegmentBearing: Float,
+        progressedMeters: Double
+    ): Float? {
+        if (vehicleBearing == null || !vehicleBearing.isFinite() || geometry.segmentCount == 0) {
+            return null
+        }
+        var minDelta = abs(GeoUtils.shortestAngleDeltaDegrees(vehicleBearing, snappedSegmentBearing))
+
+        // Near segment transition vertices (planned turns), allow smooth transition between
+        // incoming and outgoing segment bearings so legal turns never look like wrong-way travel.
+        val nextVertexMeters = geometry.cumulativeMetersAtVertex(
+            (segmentIndex + 1).coerceAtMost(geometry.points.lastIndex)
+        )
+        if (segmentIndex + 1 < geometry.segmentCount &&
+            abs(nextVertexMeters - progressedMeters) <= CORNER_HEADING_BUFFER_METERS
+        ) {
+            val nextBearing = geometry.segmentBearingAt(segmentIndex + 1)
+            minDelta = min(minDelta, abs(GeoUtils.shortestAngleDeltaDegrees(vehicleBearing, nextBearing)))
+        }
+
+        val prevVertexMeters = geometry.cumulativeMetersAtVertex(segmentIndex)
+        if (segmentIndex > 0 &&
+            abs(progressedMeters - prevVertexMeters) <= CORNER_HEADING_BUFFER_METERS
+        ) {
+            val prevBearing = geometry.segmentBearingAt(segmentIndex - 1)
+            minDelta = min(minDelta, abs(GeoUtils.shortestAngleDeltaDegrees(vehicleBearing, prevBearing)))
+        }
+        return minDelta
     }
 
     private fun resolveSecondaryManeuver(
@@ -218,9 +343,6 @@ class RouteProgressTracker(
         }
         val primaryStep = route.steps.getOrNull(upcomingIdx) ?: return null to null
 
-        // Handle OSRM roundabout pair: if upcomingIdx is `roundabout` and upcomingIdx+1 is
-        // `exit roundabout`, look one step further for the actual subsequent turn, unless
-        // another turn follows closely right after exiting the roundabout.
         var candidateIdx = upcomingIdx + 1
         var gapMeters = primaryStep.distanceMeters
 
@@ -276,5 +398,7 @@ class RouteProgressTracker(
     companion object {
         private const val MANEUVER_COMPLETION_TOLERANCE_METERS = 8.0
         private const val MAX_SNAP_LOCK_DISTANCE_METERS = 60.0
+        private const val INITIAL_REVERSAL_WINDOW_METERS = 45.0
+        private const val CORNER_HEADING_BUFFER_METERS = 28.0
     }
 }
