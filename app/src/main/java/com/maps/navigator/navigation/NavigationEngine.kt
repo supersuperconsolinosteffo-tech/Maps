@@ -25,8 +25,8 @@ import kotlin.math.abs
  * - Guards overlapping async reroute responses via monotonic sequence tokens.
  */
 class NavigationEngine(
-    private val configProvider: () -> AppConfig = { AppConfig() },
-    private val routeSelector: AdaptiveRouteSelector = AdaptiveRouteSelector()
+    private val routeSelector: AdaptiveRouteSelector = AdaptiveRouteSelector(),
+    private val configProvider: () -> AppConfig = { AppConfig() }
 ) {
     sealed class EngineEvent {
         data object None : EngineEvent()
