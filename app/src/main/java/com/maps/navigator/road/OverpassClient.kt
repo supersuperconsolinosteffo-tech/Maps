@@ -93,7 +93,8 @@ object OverpassParser {
                 maxspeedRaw = tags.optString("maxspeed").takeIf { it.isNotBlank() },
                 maxspeedForwardRaw = tags.optString("maxspeed:forward").takeIf { it.isNotBlank() },
                 maxspeedBackwardRaw = tags.optString("maxspeed:backward").takeIf { it.isNotBlank() },
-                geometry = geometry
+                geometry = geometry,
+                name = tags.optString("name").takeIf { it.isNotBlank() }
             )
         }
         return ways
@@ -118,9 +119,23 @@ object OverpassParser {
         return if (value.isFinite() && value in 0f..360f) value else null
     }
 
+    /**
+     * Overpass answers HTTP 200 even when the query fails server-side (timeout, memory limit).
+     * Such responses carry a `remark` such as "runtime error: Query timed out ..." and usually
+     * an empty `elements` array. They are reported as failures, never as "no roads here",
+     * so they are not cached as empty data.
+     */
+    internal fun isServerErrorRemark(remark: String?): Boolean {
+        if (remark.isNullOrBlank()) return false
+        val text = remark.lowercase()
+        return "error" in text || "timed out" in text || "exceeded" in text || "runtime" in text
+    }
+
     private fun elementsOf(json: String): JSONArray? {
         return try {
-            JSONObject(json).optJSONArray("elements")
+            val root = JSONObject(json)
+            if (root.has("remark") && isServerErrorRemark(root.optString("remark"))) return null
+            root.optJSONArray("elements")
         } catch (_: Exception) {
             null
         }

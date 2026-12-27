@@ -68,7 +68,7 @@ class SpeedLimitResolverTest {
     fun pointFarFromAnyRoadReturnsNoRoadAndUnavailable() {
         val ways = listOf(way(1, northRoad, maxspeed = "50"))
         val result = SpeedLimitResolver.resolve(GeoPoint(44.6, 11.3), 0f, ways, 25.0)
-        assertEquals(SpeedLimitResolution.NoRoad, result)
+        assertEquals(SpeedLimitResolution.Rejected(SpeedLimitRejection.NO_WAY_IN_RADIUS), result)
         assertEquals(SpeedLimitInfo.UNAVAILABLE, result.info)
     }
 
@@ -126,7 +126,7 @@ class SpeedLimitResolverTest {
         val crossing = listOf(GeoPoint(44.505, 11.299), GeoPoint(44.505, 11.301))
         val ways = listOf(way(1, northRoad, maxspeed = "50"), way(2, crossing, maxspeed = "30"))
         val result = SpeedLimitResolver.resolve(GeoPoint(44.505, 11.300), null, ways, 25.0)
-        assertTrue(result is SpeedLimitResolution.Ambiguous)
+        assertEquals(SpeedLimitResolution.Rejected(SpeedLimitRejection.AMBIGUOUS_NEARBY_ROADS), result)
         assertEquals(SpeedLimitInfo.UNAVAILABLE, result.info)
     }
 

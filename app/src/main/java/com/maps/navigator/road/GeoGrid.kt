@@ -2,6 +2,7 @@ package com.maps.navigator.road
 
 import com.maps.navigator.util.GeoBounds
 import com.maps.navigator.util.GeoPoint
+import kotlin.math.abs
 import kotlin.math.floor
 
 /**
@@ -35,7 +36,8 @@ class GeoGrid(val cellDegrees: Double) {
                 cells += GridCell(center.latIndex + dLat, center.lonIndex + dLon)
             }
         }
-        return cells
+        // Centre cell first, then outward: the cell under the vehicle is fetched before its neighbours.
+        return cells.sortedBy { abs(it.latIndex - center.latIndex) + abs(it.lonIndex - center.lonIndex) }
     }
 
     /**

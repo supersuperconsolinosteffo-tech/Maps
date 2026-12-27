@@ -20,7 +20,8 @@ class OsmWay(
     val maxspeedRaw: String?,
     val maxspeedForwardRaw: String?,
     val maxspeedBackwardRaw: String?,
-    val geometry: List<GeoPoint>
+    val geometry: List<GeoPoint>,
+    val name: String? = null
 ) {
     val bounds: GeoBounds = GeoBounds(
         minLat = geometry.minOf { it.latitude },

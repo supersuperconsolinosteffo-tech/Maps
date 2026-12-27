@@ -21,7 +21,6 @@ import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
-import kotlin.math.max
 import kotlin.math.min
 
 /**
@@ -45,10 +44,10 @@ class RoadIntelligenceCoordinator(
     private val traffic: TrafficManager,
     private val onCameraWarning: (String) -> Unit
 ) {
-    private val speedLimitManager = SpeedLimitManager()
+    private val speedLimitPipeline = SpeedLimitPipeline(repository, SpeedLimitManager(), dispatchers, configProvider)
     private val cameraWarnings = SpeedCameraWarningEvaluator(configProvider)
 
-    val speedLimit: StateFlow<SpeedLimitInfo> = speedLimitManager.info
+    val speedLimit: StateFlow<SpeedLimitInfo> = speedLimitPipeline.info
     val layerSettings: StateFlow<RoadLayerSettings> = settings.layers
     val dataStatus: StateFlow<RoadDataStatus> = repository.status
 
@@ -74,7 +73,6 @@ class RoadIntelligenceCoordinator(
     private var routePoiJob: Job? = null
     private var viewportPoiJob: Job? = null
     private var wayJob: Job? = null
-    private var wayJobCells: Set<GridCell> = emptySet()
     private var trafficJob: Job? = null
 
     init {
@@ -83,30 +81,26 @@ class RoadIntelligenceCoordinator(
         }
     }
 
-    /** Called for every accepted GPS fix. Cheap when no navigation is active. */
+    /**
+     * Called for every accepted GPS fix. Cheap when no navigation is active.
+     *
+     * The speed limit depends only on the fix and cached OSM ways, so it runs whenever navigation
+     * is active, even when route geometry or progress is temporarily unavailable. Camera warnings
+     * need the active route and still require it.
+     */
     suspend fun onLocation(location: LocationData, navState: NavigationState) {
-        val cfg = configProvider()
-        val progress = navState.progress
-        val geo = geometry
-        if (navState.mode != SessionMode.NAVIGATING || progress == null || geo == null) {
-            if (speedLimit.value != SpeedLimitInfo.UNAVAILABLE) speedLimitManager.reset()
+        if (navState.mode != SessionMode.NAVIGATING) {
+            if (speedLimit.value != SpeedLimitInfo.UNAVAILABLE) speedLimitPipeline.reset()
             return
         }
+
+        speedLimitPipeline.onFix(location) { cells -> requestWays(cells) }
+
+        val progress = navState.progress
+        val geo = geometry
+        if (progress == null || geo == null) return
         progressAlongMeters = progress.progressedDistanceMeters
         segmentHint = progress.currentSegmentIndex
-
-        val point = location.point
-        val cells = repository.waysGrid.neighborhood(point)
-        if (cells.any { !repository.hasWays(it) }) requestWays(cells)
-
-        val radius = max(cfg.speedLimitMatchRadiusMeters, min(location.accuracyMeters * 1.2, 40.0))
-        val bearing = location.bearingDegrees.takeIf {
-            location.hasReliableMovingBearing(cfg.minReliableHeadingSpeedKmh)
-        }
-        withContext(dispatchers.default) {
-            val ways = repository.cachedWays(cells)
-            speedLimitManager.update(point, bearing, ways, radius)
-        }
 
         val layers = settings.layers.value
         if (layers.speedCamerasEnabled && layers.cameraVoiceWarningsEnabled && routeCells.isNotEmpty()) {
@@ -133,7 +127,6 @@ class RoadIntelligenceCoordinator(
         segmentHint = 0
         cameraWarnings.reset()
         if (newRoute == null) {
-            speedLimitManager.reset()
             routeCells = emptyList()
             routePoiJob?.cancel()
         } else {
@@ -176,11 +169,13 @@ class RoadIntelligenceCoordinator(
         rebuildOverlayAsync()
     }
 
+    /**
+     * Starts one ways batch. An in-flight batch is never cancelled: cancelling mid-request wastes
+     * the Overpass call and leaves the cell uncached. The next GPS fix re-evaluates the neighbourhood.
+     */
     private fun requestWays(cells: List<GridCell>) {
-        val key = cells.toSet()
-        if (key == wayJobCells && wayJob?.isActive == true) return
-        wayJob?.cancel()
-        wayJobCells = key
+        if (wayJob?.isActive == true) return
+        if (repository.isBlocked()) return
         wayJob = scope.launch(dispatchers.io) {
             repository.ensureWays(cells)
         }

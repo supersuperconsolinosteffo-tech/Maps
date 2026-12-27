@@ -242,3 +242,33 @@ class RoadDataRepositoryTest {
         assertEquals(0, transport.calls)
     }
 }
+
+class OverpassRemarkAndFailureParsingTest {
+
+    @Test
+    fun serverSideErrorRemarksAreDetected() {
+        assertTrue(OverpassParser.isServerErrorRemark("runtime error: Query timed out in \"query\" after 25 seconds"))
+        assertTrue(OverpassParser.isServerErrorRemark("runtime error: Query run out of memory"))
+        assertFalse(OverpassParser.isServerErrorRemark(null))
+        assertFalse(OverpassParser.isServerErrorRemark(""))
+    }
+
+    @Test
+    fun runtimeErrorDocumentIsAFailureNotEmptyData() {
+        val body = """{"elements":[],"remark":"runtime error: Query timed out"}"""
+        assertNull(OverpassParser.parseWays(body))
+        assertNull(OverpassParser.parsePois(body))
+    }
+
+    @Test
+    fun genuinelyEmptyResultIsValidEmptyData() {
+        assertTrue(OverpassParser.parseWays("""{"elements":[]}""")!!.isEmpty())
+    }
+
+    @Test
+    fun gridNeighbourhoodPutsCentreCellFirst() {
+        val grid = GeoGrid(0.01)
+        val point = GeoPoint(44.505, 11.305)
+        assertEquals(grid.cellOf(point), grid.neighborhood(point).first())
+    }
+}

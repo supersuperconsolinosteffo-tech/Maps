@@ -80,6 +80,7 @@ class RoadDataRepository(
         var loaded = 0
         for (cell in cells) {
             if (wayCache.contains(cell)) {
+                RoadDiagnostics.overpass(OverpassQueryKind.WAYS, OverpassOutcome.CACHE_HIT)
                 loaded++
                 continue
             }
@@ -96,6 +97,7 @@ class RoadDataRepository(
         var loaded = 0
         for (cell in cells) {
             if (poiCache.contains(cell)) {
+                RoadDiagnostics.overpass(OverpassQueryKind.POIS, OverpassOutcome.CACHE_HIT)
                 loaded++
                 continue
             }
@@ -121,6 +123,7 @@ class RoadDataRepository(
         val now = clock()
         if (now < blockedUntilMs) {
             _status.value = RoadDataStatus.UNAVAILABLE
+            RoadDiagnostics.overpass(kind, OverpassOutcome.SKIPPED_BACKOFF)
             return@withLock null
         }
         val cfg = configProvider()
@@ -134,14 +137,20 @@ class RoadDataRepository(
                 is AppResult.Error -> {
                     blockedUntilMs = clock() + cfg.overpassBackoffMs
                     _status.value = RoadDataStatus.UNAVAILABLE
+                    RoadDiagnostics.overpass(kind, OverpassOutcome.HTTP_ERROR, httpCode = result.httpCode)
                     null
                 }
                 is AppResult.Success -> {
                     val parsed = withContext(dispatchers.default) { parse(result.data) }
                     if (parsed == null) {
+                        // A malformed or server-side-failed response must back off like a network
+                        // error; otherwise every GPS fix would issue another Overpass request.
+                        blockedUntilMs = clock() + cfg.overpassBackoffMs
                         _status.value = RoadDataStatus.UNAVAILABLE
+                        RoadDiagnostics.overpass(kind, OverpassOutcome.MALFORMED_OR_SERVER_ERROR)
                     } else {
                         _status.value = RoadDataStatus.READY
+                        RoadDiagnostics.overpass(kind, OverpassOutcome.OK, itemCount = (parsed as? List<*>)?.size)
                     }
                     parsed
                 }
@@ -157,5 +166,5 @@ class RoadDataRepository(
     }
 
     /** Exposed for diagnostics and tests. */
-    internal fun isBlocked(): Boolean = clock() < blockedUntilMs
+    fun isBlocked(): Boolean = clock() < blockedUntilMs
 }

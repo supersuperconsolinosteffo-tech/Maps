@@ -7,7 +7,9 @@ import com.maps.navigator.core.DispatcherProvider
 import com.maps.navigator.core.UrlConnectionHttpTransport
 import com.maps.navigator.road.RoadDataRepository
 import com.maps.navigator.road.RoadIntelligenceCoordinator
+import com.maps.navigator.road.RoadDiagnostics
 import com.maps.navigator.road.RoadIntelligenceSettings
+import com.maps.navigator.road.RoadLogSink
 import com.maps.navigator.road.TrafficManager
 import com.maps.navigator.road.TrafficRequestBudget
 import com.maps.navigator.location.AndroidLocationRepository
@@ -109,6 +111,15 @@ class AppContainer(application: Application) {
             dailyLimit = { _config.value.trafficDailyRequestBudget }
         )
     )
+
+    init {
+        // Road diagnostics go to logcat only in debug builds; release builds emit nothing.
+        RoadDiagnostics.sink = if (BuildConfig.DEBUG) {
+            RoadLogSink { tag, message -> android.util.Log.d(tag, message) }
+        } else {
+            null
+        }
+    }
 
     val roadIntelligence = RoadIntelligenceCoordinator(
         scope = roadScope,
