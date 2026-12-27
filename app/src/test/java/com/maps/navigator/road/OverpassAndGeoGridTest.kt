@@ -266,6 +266,17 @@ class OverpassRemarkAndFailureParsingTest {
     }
 
     @Test
+    fun paddedLookupRequestsOnlyTheCellsTheRadiusTouches() {
+        val grid = GeoGrid(0.01)
+        // Well inside a cell: only one cell is needed.
+        assertEquals(1, grid.cellsAround(GeoPoint(44.5050, 11.3050), 0.0006).size)
+        // Near the eastern edge of a cell: the neighbour is needed too, centre first.
+        val edge = grid.cellsAround(GeoPoint(44.5050, 11.3099), 0.0006)
+        assertEquals(2, edge.size)
+        assertEquals(grid.cellOf(GeoPoint(44.5050, 11.3099)), edge.first())
+    }
+
+    @Test
     fun gridNeighbourhoodPutsCentreCellFirst() {
         val grid = GeoGrid(0.01)
         val point = GeoPoint(44.505, 11.305)

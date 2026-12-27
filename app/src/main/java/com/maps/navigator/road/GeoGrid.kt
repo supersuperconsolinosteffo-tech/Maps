@@ -41,6 +41,25 @@ class GeoGrid(val cellDegrees: Double) {
     }
 
     /**
+     * Only the cells touched by a square of [paddingDegrees] around [point], centre cell first.
+     * Usually one cell: a 3x3 neighbourhood would cost nine Overpass queries on a cold start.
+     */
+    fun cellsAround(point: GeoPoint, paddingDegrees: Double): List<GridCell> {
+        val minLat = floor((point.latitude - paddingDegrees) / cellDegrees).toInt()
+        val maxLat = floor((point.latitude + paddingDegrees) / cellDegrees).toInt()
+        val minLon = floor((point.longitude - paddingDegrees) / cellDegrees).toInt()
+        val maxLon = floor((point.longitude + paddingDegrees) / cellDegrees).toInt()
+        val center = cellOf(point)
+        val cells = ArrayList<GridCell>(4)
+        for (lat in minLat..maxLat) {
+            for (lon in minLon..maxLon) {
+                cells += GridCell(lat, lon)
+            }
+        }
+        return cells.sortedBy { abs(it.latIndex - center.latIndex) + abs(it.lonIndex - center.lonIndex) }
+    }
+
+    /**
      * Cells intersecting [bounds], capped at [maxCells] and ordered nearest-first to [center]
      * so that a capped viewport still loads the area the user is looking at.
      */

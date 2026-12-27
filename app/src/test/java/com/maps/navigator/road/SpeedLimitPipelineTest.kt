@@ -273,8 +273,10 @@ class SpeedLimitPipelineRegressionTest {
         val h = Harness(OverpassStub { okWays(waysResponse(wayJson(1, "residential", mapOf("maxspeed" to "50"), urbanRoad))) })
         h.onFix(fix(44.5050, 11.3000))
         h.completeRequests()
+        val afterLoad = h.stub.waysCalls
+        assertTrue(afterLoad >= 1)
         repeat(20) { h.onFix(fix(44.5050, 11.3000)) }
-        assertEquals(1, h.stub.waysCalls)
+        assertEquals("cached cells must not trigger new Overpass queries", afterLoad, h.stub.waysCalls)
         assertEquals(50, h.pipeline.info.value.limitKmh)
     }
 
@@ -286,13 +288,13 @@ class SpeedLimitPipelineRegressionTest {
         )
         h.onFix(fix(44.5050, 11.3000))
         h.completeRequests()
-        assertEquals(1, h.stub.waysCalls)
+        val beforeExpiry = h.stub.waysCalls
 
         h.clockRef[0] = 5_000L
         val expired = h.onFix(fix(44.5050, 11.3000))
         assertTrue(expired is SpeedLimitResolution.Rejected)
         h.completeRequests()
-        assertEquals(2, h.stub.waysCalls)
+        assertTrue("expired cells must be fetched again", h.stub.waysCalls > beforeExpiry)
     }
 
     @Test

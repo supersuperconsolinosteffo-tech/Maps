@@ -291,7 +291,7 @@ class SpeedLimitPipeline(
     suspend fun onFix(location: LocationData, requestWays: (List<GridCell>) -> Unit): SpeedLimitResolution {
         val cfg = configProvider()
         val point = location.point
-        val cells = repository.waysGrid.neighborhood(point)
+        val cells = repository.waysGrid.cellsAround(point, MATCH_PADDING_DEGREES)
         if (cells.any { !repository.hasWays(it) }) requestWays(cells)
 
         val radius = max(cfg.speedLimitMatchRadiusMeters, min(location.accuracyMeters * 1.2, MAX_ACCURACY_RADIUS_METERS))
@@ -328,5 +328,8 @@ class SpeedLimitPipeline(
 
     companion object {
         private const val MAX_ACCURACY_RADIUS_METERS = 40.0
+
+        /** Covers the largest match radius (40 m) plus margin, so every candidate way is in a fetched cell. */
+        private const val MATCH_PADDING_DEGREES = 0.0006
     }
 }
