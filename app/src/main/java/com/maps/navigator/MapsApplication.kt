@@ -5,6 +5,11 @@ import com.maps.navigator.core.AppConfig
 import com.maps.navigator.core.DefaultDispatcherProvider
 import com.maps.navigator.core.DispatcherProvider
 import com.maps.navigator.core.UrlConnectionHttpTransport
+import com.maps.navigator.road.RoadDataRepository
+import com.maps.navigator.road.RoadIntelligenceCoordinator
+import com.maps.navigator.road.RoadIntelligenceSettings
+import com.maps.navigator.road.TrafficManager
+import com.maps.navigator.road.TrafficRequestBudget
 import com.maps.navigator.location.AndroidLocationRepository
 import com.maps.navigator.location.LocationFilter
 import com.maps.navigator.location.LocationManagerProvider
@@ -17,6 +22,8 @@ import com.maps.navigator.search.NominatimSingleSearchClient
 import com.maps.navigator.search.PhotonSearchClient
 import com.maps.navigator.search.SearchRepository
 import com.maps.navigator.voice.VoiceGuidanceManager
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -33,7 +40,9 @@ class AppContainer(application: Application) {
             mapStyleLightUrl = BuildConfig.DEFAULT_MAP_STYLE_URL,
             mapStyleDarkUrl = BuildConfig.DEFAULT_DARK_MAP_STYLE_URL,
             photonBaseUrl = BuildConfig.DEFAULT_PHOTON_BASE_URL,
-            osrmBaseUrl = BuildConfig.DEFAULT_OSRM_BASE_URL
+            osrmBaseUrl = BuildConfig.DEFAULT_OSRM_BASE_URL,
+            overpassBaseUrl = BuildConfig.DEFAULT_OVERPASS_BASE_URL,
+            tomTomApiKey = BuildConfig.TOMTOM_API_KEY
         )
     )
     val configFlow: StateFlow<AppConfig> = _config.asStateFlow()
@@ -82,6 +91,33 @@ class AppContainer(application: Application) {
     val voiceGuidanceManager = VoiceGuidanceManager(
         context = application,
         configProvider = { _config.value }
+    )
+
+    // Road intelligence: application-scoped so cached road data survives ViewModel recreation.
+    private val roadScope = CoroutineScope(SupervisorJob() + dispatchers.default)
+    private val roadSettings = RoadIntelligenceSettings(application)
+    private val roadRepository = RoadDataRepository(
+        httpTransport = httpTransport,
+        configProvider = { _config.value },
+        dispatchers = dispatchers
+    )
+    private val trafficManager = TrafficManager(
+        httpTransport = httpTransport,
+        configProvider = { _config.value },
+        budget = TrafficRequestBudget(
+            store = roadSettings,
+            dailyLimit = { _config.value.trafficDailyRequestBudget }
+        )
+    )
+
+    val roadIntelligence = RoadIntelligenceCoordinator(
+        scope = roadScope,
+        dispatchers = dispatchers,
+        configProvider = { _config.value },
+        settings = roadSettings,
+        repository = roadRepository,
+        traffic = trafficManager,
+        onCameraWarning = { text -> voiceGuidanceManager.announceHazard(text) }
     )
 }
 

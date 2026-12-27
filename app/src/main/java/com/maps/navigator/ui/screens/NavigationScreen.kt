@@ -23,13 +23,16 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.viewinterop.AndroidView
 import com.maps.navigator.map.MapLibreController
+import com.maps.navigator.road.RoadLayerSettings
 import com.maps.navigator.navigation.SessionMode
 import com.maps.navigator.search.SearchResult
 import com.maps.navigator.ui.NavigationUiState
+import com.maps.navigator.ui.components.HazardInfoCard
 import com.maps.navigator.ui.components.ManeuverBanner
 import com.maps.navigator.ui.components.MapControls
 import com.maps.navigator.ui.components.NextManeuverBanner
 import com.maps.navigator.ui.components.OsmAttributionBadge
+import com.maps.navigator.ui.components.RoadLayersDialog
 import com.maps.navigator.ui.components.RouteSummaryPanel
 import com.maps.navigator.ui.components.Speedometer
 import com.maps.navigator.voice.VoiceEngineAvailability
@@ -66,9 +69,18 @@ fun NavigationScreen(
     onDismissBanner: () -> Unit,
     onOpenSettings: () -> Unit,
     onCloseSettings: () -> Unit,
-    onSaveSettings: (String, String, String, String, Boolean) -> Unit
+    onSaveSettings: (String, String, String, String, Boolean) -> Unit,
+    onOpenLayers: () -> Unit,
+    onCloseLayers: () -> Unit,
+    onUpdateRoadLayers: ((RoadLayerSettings) -> RoadLayerSettings) -> Unit,
+    onDismissHazard: () -> Unit
 ) {
     val isDark = isSystemInDarkTheme()
+
+    // Road overlays (traffic, cameras, signals) are pushed as data updates; the map layers persist.
+    LaunchedEffect(uiState.roadOverlay, uiState.roadLayers) {
+        mapController.renderRoadOverlay(uiState.roadOverlay, uiState.roadLayers)
+    }
 
     // Synchronize theme changes with MapLibre style without recreating MapView
     LaunchedEffect(isDark) {
@@ -113,7 +125,8 @@ fun NavigationScreen(
                 onRecenter = onRecenter,
                 onToggle3d = onToggle3d,
                 onZoomIn = onZoomIn,
-                onZoomOut = onZoomOut
+                onZoomOut = onZoomOut,
+                onOpenLayers = onOpenLayers
             )
         } else {
             RoutePreviewScreen(
@@ -138,9 +151,30 @@ fun NavigationScreen(
                 onCloseSettings = onCloseSettings,
                 onSaveSettings = { light, dark, osrm, photon ->
                     onSaveSettings(light, dark, osrm, photon, isDark)
-                }
+                },
+                onOpenLayers = onOpenLayers
             )
         }
+
+        uiState.hazardSelection?.let { selection ->
+            HazardInfoCard(
+                selection = selection,
+                onDismiss = onDismissHazard,
+                modifier = Modifier
+                    .align(Alignment.CenterStart)
+                    .padding(start = 14.dp)
+            )
+        }
+    }
+
+    if (uiState.isLayersDialogOpen) {
+        RoadLayersDialog(
+            layers = uiState.roadLayers,
+            trafficStatus = uiState.trafficStatus,
+            dataStatus = uiState.roadDataStatus,
+            onChange = onUpdateRoadLayers,
+            onDismiss = onCloseLayers
+        )
     }
 }
 
@@ -152,7 +186,8 @@ private fun ActiveNavigationHud(
     onRecenter: () -> Unit,
     onToggle3d: () -> Unit,
     onZoomIn: () -> Unit,
-    onZoomOut: () -> Unit
+    onZoomOut: () -> Unit,
+    onOpenLayers: () -> Unit
 ) {
     val nav = uiState.navigation
     val progress = nav.progress
@@ -245,7 +280,8 @@ private fun ActiveNavigationHud(
                     onToggle3d = onToggle3d,
                     onToggleMute = onToggleMute,
                     onZoomIn = onZoomIn,
-                    onZoomOut = onZoomOut
+                    onZoomOut = onZoomOut,
+                    onOpenLayers = onOpenLayers
                 )
             }
 

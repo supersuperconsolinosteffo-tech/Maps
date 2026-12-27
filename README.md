@@ -72,3 +72,51 @@ Il workflow `.github/workflows/android-ci.yml` esegue automaticamente su runner 
 ## Attribuzione
 
 Dati cartografici e stradali **© OpenStreetMap contributors** (ODbL). Per distribuzioni ad alto volume di traffico in produzione si raccomanda di configurare istanze self-hosted o dedicate di tile vector, Photon e OSRM tramite i parametri sopra indicati.
+
+## Road intelligence (traffic, speed limits, cameras, traffic lights)
+
+These layers extend the navigator. Navigation, GPS, voice guidance and adaptive rerouting work
+without them, and each layer degrades to "unavailable" instead of blocking navigation.
+
+| Feature | Source | Setup |
+|---|---|---|
+| Live traffic colours on roads | TomTom Traffic Flow Segment Data v4 | Requires a TomTom API key (see below) |
+| Speed limit under live speed | OpenStreetMap `maxspeed` (incl. `:forward`/`:backward`, `mph`, `IT:urban`) | None |
+| Fixed speed cameras (icons, voice warnings) | OpenStreetMap `highway=speed_camera` | None |
+| Traffic signal icons | OpenStreetMap `highway=traffic_signals` | None |
+
+### TomTom API key (traffic only)
+
+1. Create a free TomTom developer account and generate an API key with the Traffic Flow product.
+2. Add it to your **local** `~/.gradle/gradle.properties` (never commit it):
+
+   ```properties
+   TOMTOM_API_KEY=your_key_here
+   ```
+
+   Alternatively, export `TOMTOM_API_KEY` as an environment variable before building.
+3. Without a key the traffic layer shows "not configured" and no traffic requests are made.
+
+The app caps traffic requests per UTC day (`trafficDailyRequestBudget`, default 600), caches results
+for 3 minutes, and stops requests after an invalid key (403) or rate limiting (429). Check TomTom's
+current pricing and quota terms before you deploy; free quotas change.
+
+### OpenStreetMap data (speed limits, cameras, signals)
+
+- Data is fetched from an Overpass API instance (`OVERPASS_BASE_URL`, default
+  `https://overpass.private.coffee/api/interpreter`). The public `overpass-api.de` server is not used
+  by default because its usage policy excludes app traffic. Point `OVERPASS_BASE_URL` at your own
+  instance for heavy use.
+- Requests are serialised, spaced at least 1.5 s apart, cached per map cell for 24 h, and back off
+  after errors.
+- Attribution: © OpenStreetMap contributors (ODbL), shown in the layers panel.
+
+### Limitations
+
+- Speed-camera and traffic-light data comes from volunteer OpenStreetMap mapping. It is **not a complete
+  database**, and locations or directions may be missing or outdated. Always follow posted signage.
+- Speed limits are only shown when OSM has a usable `maxspeed` for the matched road. Italian
+  defaults (`IT:urban` 50, `IT:rural` 90, `IT:motorway` 130) are labelled "Limite generale", not map data.
+  Conditional, variable or ambiguous limits are not shown.
+- Traffic colours depend on TomTom coverage and are not shown when the service returns no data.
+- Layers can be switched off in **Livelli**. Camera voice warnings have their own switch.

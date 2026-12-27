@@ -42,6 +42,10 @@ fun NavigationScreenHost(
         onDismissBanner = viewModel::onDismissBanner,
         onOpenSettings = viewModel::onOpenSettings,
         onCloseSettings = viewModel::onCloseSettings,
-        onSaveSettings = viewModel::onSaveEndpointSettings
+        onSaveSettings = viewModel::onSaveEndpointSettings,
+        onOpenLayers = viewModel::onOpenLayersDialog,
+        onCloseLayers = viewModel::onCloseLayersDialog,
+        onUpdateRoadLayers = viewModel::onUpdateRoadLayers,
+        onDismissHazard = viewModel::onDismissHazardSelection
     )
 }

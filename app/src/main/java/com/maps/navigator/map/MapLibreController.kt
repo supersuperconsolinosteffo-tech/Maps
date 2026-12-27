@@ -6,6 +6,9 @@ import android.graphics.RectF
 import com.maps.navigator.core.AppConfig
 import com.maps.navigator.location.LocationData
 import com.maps.navigator.navigation.SessionMode
+import com.maps.navigator.road.HazardSelection
+import com.maps.navigator.road.RoadLayerSettings
+import com.maps.navigator.road.RoadOverlayPayload
 import com.maps.navigator.routing.RouteAlternative
 import com.maps.navigator.util.GeoBounds
 import com.maps.navigator.util.GeoPoint
@@ -31,8 +34,10 @@ class MapLibreController(
     private val density = appContext.resources.displayMetrics.density.coerceAtLeast(1f)
 
     val cameraController = CameraController(configProvider)
+    private val overlayManager = MapOverlayManager(appContext)
     private val routeLayerManager = RouteLayerManager(appContext)
     private val locationMarkerManager = LocationMarkerManager(appContext)
+    private var hazardSelectionActive = false
 
     private var mapViewRef: MapView? = null
     private var mapRef: MapLibreMap? = null
@@ -46,6 +51,12 @@ class MapLibreController(
     private var cachedSessionMode: SessionMode = SessionMode.IDLE
 
     var onAlternativeRouteTapped: ((String) -> Unit)? = null
+
+    /** Fired when the map settles; bounds, zoom, and centre drive POI and traffic sampling. */
+    var onViewportIdle: ((GeoBounds, Double, GeoPoint) -> Unit)? = null
+
+    /** Fired when a speed camera or traffic signal is tapped, and with `null` when the selection is cleared. */
+    var onHazardSelected: ((HazardSelection?) -> Unit)? = null
 
     private val _mapErrorMessage = MutableStateFlow<String?>(null)
     val mapErrorMessage: StateFlow<String?> = _mapErrorMessage.asStateFlow()
@@ -66,6 +77,16 @@ class MapLibreController(
             configureUiSettings(map)
             cameraController.attachGestureListener(map)
             attachRouteClickListener(map)
+            map.addOnCameraIdleListener {
+                val region = map.projection.visibleRegion.latLngBounds
+                val pos = map.cameraPosition
+                val target = pos.target ?: return@addOnCameraIdleListener
+                onViewportIdle?.invoke(
+                    GeoBounds(region.latitudeSouth, region.longitudeWest, region.latitudeNorth, region.longitudeEast),
+                    pos.zoom,
+                    GeoPoint(target.latitude, target.longitude)
+                )
+            }
 
             if (!isInitialCameraPositioned) {
                 isInitialCameraPositioned = true
@@ -103,6 +124,8 @@ class MapLibreController(
         routeLayerManager.onStyleReloaded()
         map.setStyle(Style.Builder().fromUri(styleUrl)) { style ->
             _mapErrorMessage.value = null
+            // Overlays are added first so every route layer sits above traffic and markers.
+            overlayManager.ensureInitialized(style)
             routeLayerManager.ensureInitialized(style)
             locationMarkerManager.ensureInitialized(style)
             // Re-apply current state onto freshly loaded style
@@ -132,10 +155,43 @@ class MapLibreController(
         }
     }
 
+    /**
+     * Pushes road-intelligence GeoJSON and layer visibility to the map. Only data and
+     * visibility are updated; the sources and layers are never recreated.
+     */
+    fun renderRoadOverlay(payload: RoadOverlayPayload, layers: RoadLayerSettings) {
+        val style = mapRef?.style
+        overlayManager.update(payload, layers, style)
+    }
+
     private fun attachRouteClickListener(map: MapLibreMap) {
         map.addOnMapClickListener { clickedLatLng ->
-            if (cachedRoutes.size <= 1) return@addOnMapClickListener false
             val screenPt: PointF = map.projection.toScreenLocation(clickedLatLng)
+
+            // Camera and signal markers take precedence over route selection.
+            val markerSlop = 18f * density
+            val markerFeatures = map.queryRenderedFeatures(
+                RectF(
+                    screenPt.x - markerSlop,
+                    screenPt.y - markerSlop,
+                    screenPt.x + markerSlop,
+                    screenPt.y + markerSlop
+                ),
+                MapOverlayManager.LAYER_CAMERAS,
+                MapOverlayManager.LAYER_SIGNALS
+            )
+            val selection = overlayManager.selectionFrom(markerFeatures)
+            if (selection != null) {
+                hazardSelectionActive = true
+                onHazardSelected?.invoke(selection)
+                return@addOnMapClickListener true
+            }
+            if (hazardSelectionActive) {
+                hazardSelectionActive = false
+                onHazardSelected?.invoke(null)
+            }
+
+            if (cachedRoutes.size <= 1) return@addOnMapClickListener false
             val slop = 22f * density
             val hitBox = RectF(
                 screenPt.x - slop,
@@ -257,36 +313,6 @@ class MapLibreController(
         mapRef?.let { cameraController.zoomOut(it) }
     }
 
-    /**
-     * Queries rendered road vector features at the vehicle's position for an explicit
-     * OSM `maxspeed` or `max_speed` attribute when exposed by the active vector tile style.
-     * Must only be called on the Main Thread when the active road segment changes.
-     */
-    fun queryRenderedMaxSpeedTagAt(point: GeoPoint): String? {
-        val map = mapRef ?: return null
-        val style = map.style ?: return null
-        if (!style.isFullyLoaded || !point.isValid) return null
-
-        return try {
-            val screenPt = map.projection.toScreenLocation(LatLng(point.latitude, point.longitude))
-            val radius = 10f * density
-            val rect = RectF(screenPt.x - radius, screenPt.y - radius, screenPt.x + radius, screenPt.y + radius)
-            val features = map.queryRenderedFeatures(rect)
-            for (feature in features) {
-                for (propName in MAXSPEED_PROPERTY_KEYS) {
-                    if (feature.hasProperty(propName)) {
-                        val raw = runCatching { feature.getStringProperty(propName) }.getOrNull()
-                            ?: runCatching { feature.getNumberProperty(propName)?.toInt()?.toString() }.getOrNull()
-                        if (!raw.isNullOrBlank()) return raw
-                    }
-                }
-            }
-            null
-        } catch (_: Throwable) {
-            null
-        }
-    }
-
     fun detach() {
         mapRef = null
         mapViewRef = null
@@ -311,6 +337,5 @@ class MapLibreController(
     companion object {
         private const val DEFAULT_ITALY_LAT = 43.77
         private const val DEFAULT_ITALY_LON = 11.25
-        private val MAXSPEED_PROPERTY_KEYS = arrayOf("maxspeed", "max_speed", "maxspeed:forward")
     }
 }

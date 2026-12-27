@@ -73,6 +73,7 @@ fun RoutePreviewScreen(
     onOpenSettings: () -> Unit,
     onCloseSettings: () -> Unit,
     onSaveSettings: (String, String, String, String) -> Unit,
+    onOpenLayers: () -> Unit,
     modifier: Modifier = Modifier
 ) {
     Box(modifier = modifier.fillMaxSize()) {
@@ -163,6 +164,7 @@ fun RoutePreviewScreen(
             onToggleMute = {},
             onZoomIn = onZoomIn,
             onZoomOut = onZoomOut,
+            onOpenLayers = onOpenLayers,
             modifier = Modifier
                 .align(Alignment.CenterEnd)
                 .padding(end = 14.dp)

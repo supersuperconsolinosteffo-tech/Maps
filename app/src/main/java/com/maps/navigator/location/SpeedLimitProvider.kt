@@ -1,101 +1,69 @@
 package com.maps.navigator.location
 
-import com.maps.navigator.util.GeoPoint
 import kotlin.math.roundToInt
 
+/** Origin of a displayed speed limit. Inferred legal defaults are never presented as explicit map data. */
+enum class SpeedLimitSource {
+    /** No reliable limit is known for the current road segment. */
+    NONE,
+
+    /** Explicit numeric `maxspeed` (or directional variant) on the matched OSM way. */
+    EXPLICIT_MAP_DATA,
+
+    /** Country-level legal default referenced by an OSM tag such as `IT:urban`. */
+    GENERAL_LEGAL_DEFAULT
+}
+
 /**
- * Optional speed-limit information derived strictly from real OSM `maxspeed` tags
- * when exposed by the active map vector tiles or explicit route metadata.
- *
- * Never invents speed limits from highway classification. Road signage always
- * remains the authoritative legal reference.
+ * Speed limit for the road segment currently occupied by the vehicle.
+ * [limitKmh] is `null` whenever data is missing or ambiguous; limits are never invented.
  */
 data class SpeedLimitInfo(
     val limitKmh: Int?,
-    val isFromMapData: Boolean = limitKmh != null
+    val source: SpeedLimitSource
 ) {
+    val isFromMapData: Boolean
+        get() = source == SpeedLimitSource.EXPLICIT_MAP_DATA
+
     companion object {
-        val UNAVAILABLE = SpeedLimitInfo(limitKmh = null, isFromMapData = false)
-    }
-}
-
-interface SpeedLimitProvider {
-    suspend fun getSpeedLimitForSegment(
-        point: GeoPoint,
-        roadName: String?,
-        stepMaxSpeedKmh: Int?
-    ): SpeedLimitInfo
-}
-
-/**
- * Queries vector-tile road feature tags via [MapRoadTagLookup] only when the
- * road segment changes, falling back to [SpeedLimitInfo.UNAVAILABLE] (`--`)
- * when no explicit `maxspeed` data exists.
- */
-class MapFeatureSpeedLimitProvider(
-    private val mapRoadTagLookup: (() -> String?)? = null
-) : SpeedLimitProvider {
-
-    private var cachedSegmentKey: String? = null
-    private var cachedInfo: SpeedLimitInfo = SpeedLimitInfo.UNAVAILABLE
-
-    override suspend fun getSpeedLimitForSegment(
-        point: GeoPoint,
-        roadName: String?,
-        stepMaxSpeedKmh: Int?
-    ): SpeedLimitInfo {
-        if (stepMaxSpeedKmh != null && stepMaxSpeedKmh in 5..250) {
-            return SpeedLimitInfo(limitKmh = stepMaxSpeedKmh, isFromMapData = true)
-        }
-
-        val key = "${roadName.orEmpty()}_${(point.latitude * 200).roundToInt()}_${(point.longitude * 200).roundToInt()}"
-        if (key == cachedSegmentKey) {
-            return cachedInfo
-        }
-
-        val rawTag = mapRoadTagLookup?.invoke()
-        val parsed = OsmMaxSpeedParser.parseKmh(rawTag)
-        val result = if (parsed != null) {
-            SpeedLimitInfo(limitKmh = parsed, isFromMapData = true)
-        } else {
-            SpeedLimitInfo.UNAVAILABLE
-        }
-        cachedSegmentKey = key
-        cachedInfo = result
-        return result
+        val UNAVAILABLE = SpeedLimitInfo(limitKmh = null, source = SpeedLimitSource.NONE)
     }
 }
 
 /**
- * Parses standard OpenStreetMap `maxspeed` tag values without inventing limits.
+ * Parses OpenStreetMap `maxspeed` values. Supports plain km/h, explicit km/h, mph,
+ * and the OSM country presets for Italy. Conditional, variable, or unknown values yield no limit.
  */
 object OsmMaxSpeedParser {
 
     private val numericRegex = Regex("""^\s*(\d{1,3})\s*(km/h|kmh|kph|mph)?\s*$""", RegexOption.IGNORE_CASE)
 
-    fun parseKmh(rawTag: String?): Int? {
-        val tag = rawTag?.trim()?.takeIf { it.isNotEmpty() } ?: return null
+    /** Legacy numeric-only view: returns the km/h value for any recognised format. */
+    fun parseKmh(rawTag: String?): Int? = parse(rawTag).limitKmh
+
+    fun parse(rawTag: String?): SpeedLimitInfo {
+        val tag = rawTag?.trim()?.takeIf { it.isNotEmpty() } ?: return SpeedLimitInfo.UNAVAILABLE
         val normalized = tag.lowercase()
-        if (normalized == "none" || normalized == "signals" || normalized == "variable" || normalized == "unknown") {
-            return null
-        }
-        // Standard OSM statutory zone tags when explicitly tagged in OSM data
+        if (normalized in NON_LIMIT_VALUES) return SpeedLimitInfo.UNAVAILABLE
+
+        // OSM country presets (Italy). These are legal defaults, not per-road signage data.
         when (normalized) {
-            "it:urban" -> return 50
-            "it:rural" -> return 90
-            "it:trunk" -> return 110
-            "it:motorway" -> return 130
-            "walk", "it:walk" -> return 10
+            "it:urban" -> return general(50)
+            "it:rural" -> return general(90)
+            "it:trunk" -> return general(110)
+            "it:motorway" -> return general(130)
+            "walk", "it:walk" -> return general(10)
         }
 
-        val match = numericRegex.matchEntire(tag) ?: return null
-        val value = match.groupValues[1].toIntOrNull() ?: return null
+        val match = numericRegex.matchEntire(tag) ?: return SpeedLimitInfo.UNAVAILABLE
+        val value = match.groupValues[1].toIntOrNull() ?: return SpeedLimitInfo.UNAVAILABLE
         val unit = match.groupValues[2].lowercase()
-        val kmh = if (unit == "mph") {
-            (value * 1.60934).roundToInt()
-        } else {
-            value
-        }
-        return kmh.takeIf { it in 5..250 }
+        val kmh = if (unit == "mph") (value * 1.60934).roundToInt() else value
+        if (kmh !in 5..250) return SpeedLimitInfo.UNAVAILABLE
+        return SpeedLimitInfo(limitKmh = kmh, source = SpeedLimitSource.EXPLICIT_MAP_DATA)
     }
+
+    private fun general(kmh: Int) = SpeedLimitInfo(limitKmh = kmh, source = SpeedLimitSource.GENERAL_LEGAL_DEFAULT)
+
+    private val NON_LIMIT_VALUES = setOf("none", "signals", "variable", "unknown", "implicit", "default")
 }

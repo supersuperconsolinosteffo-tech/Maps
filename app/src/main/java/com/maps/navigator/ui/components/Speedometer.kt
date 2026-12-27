@@ -92,7 +92,7 @@ fun Speedometer(
 
             Spacer(modifier = Modifier.height(6.dp))
 
-            // Speed limit indicator (shows real OSM maxspeed or `--`; never invented)
+            // Speed limit indicator: explicit OSM maxspeed or a confidently-established legal default; `--` otherwise
             Row(
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(5.dp)
@@ -124,7 +124,7 @@ fun Speedometer(
 
             if (knownLimit != null) {
                 Text(
-                    text = "Dato mappa",
+                    text = if (speedLimit.isFromMapData) "Dato mappa" else "Limite generale",
                     style = MaterialTheme.typography.labelMedium,
                     color = MaterialTheme.colorScheme.onSurfaceVariant
                 )

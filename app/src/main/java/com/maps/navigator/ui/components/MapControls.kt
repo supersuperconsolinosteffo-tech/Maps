@@ -37,13 +37,32 @@ fun MapControls(
     onToggleMute: () -> Unit,
     onZoomIn: () -> Unit,
     onZoomOut: () -> Unit,
-    modifier: Modifier = Modifier
+    modifier: Modifier = Modifier,
+    onOpenLayers: (() -> Unit)? = null
 ) {
     Column(
         horizontalAlignment = Alignment.End,
         verticalArrangement = Arrangement.spacedBy(10.dp),
         modifier = modifier
     ) {
+        if (onOpenLayers != null) {
+            Button(
+                onClick = onOpenLayers,
+                shape = RoundedCornerShape(24.dp),
+                colors = ButtonDefaults.buttonColors(
+                    containerColor = MaterialTheme.colorScheme.surface,
+                    contentColor = MaterialTheme.colorScheme.onSurface
+                ),
+                contentPadding = PaddingValues(horizontal = 16.dp, vertical = 10.dp),
+                modifier = Modifier.height(48.dp)
+            ) {
+                Text(
+                    text = "Livelli",
+                    style = MaterialTheme.typography.bodyMedium,
+                    fontWeight = FontWeight.Bold
+                )
+            }
+        }
         if (!isFollowingCamera) {
             Button(
                 onClick = onRecenter,

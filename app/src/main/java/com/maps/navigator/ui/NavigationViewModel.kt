@@ -12,9 +12,13 @@ import com.maps.navigator.location.GpsSignalStatus
 import com.maps.navigator.location.LocationData
 import com.maps.navigator.location.LocationRepository
 import com.maps.navigator.location.LocationTrackingMode
-import com.maps.navigator.location.MapFeatureSpeedLimitProvider
 import com.maps.navigator.location.SpeedLimitInfo
-import com.maps.navigator.location.SpeedLimitProvider
+import com.maps.navigator.road.HazardSelection
+import com.maps.navigator.road.RoadIntelligenceCoordinator
+import com.maps.navigator.road.RoadLayerSettings
+import com.maps.navigator.road.RoadOverlayPayload
+import com.maps.navigator.road.RoadDataStatus
+import com.maps.navigator.road.TrafficServiceStatus
 import com.maps.navigator.map.MapLibreController
 import com.maps.navigator.navigation.NavigationEngine
 import com.maps.navigator.navigation.NavigationState
@@ -24,6 +28,7 @@ import com.maps.navigator.routing.RoutingRequestOptions
 import com.maps.navigator.search.SearchRepository
 import com.maps.navigator.search.SearchResult
 import com.maps.navigator.service.NavigationLocationService
+import com.maps.navigator.util.GeoBounds
 import com.maps.navigator.util.GeoPoint
 import com.maps.navigator.voice.VoiceEngineAvailability
 import com.maps.navigator.voice.VoiceGuidanceManager
@@ -33,6 +38,8 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.distinctUntilChangedBy
+import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -59,7 +66,21 @@ data class NavigationUiState(
     val voiceAvailability: VoiceEngineAvailability = VoiceEngineAvailability.INITIALIZING,
     val speedLimitInfo: SpeedLimitInfo = SpeedLimitInfo.UNAVAILABLE,
     val isSettingsDialogOpen: Boolean = false,
-    val config: AppConfig = AppConfig()
+    val config: AppConfig = AppConfig(),
+    val roadLayers: RoadLayerSettings = RoadLayerSettings(),
+    val roadOverlay: RoadOverlayPayload = RoadOverlayPayload.EMPTY,
+    val trafficStatus: TrafficServiceStatus = TrafficServiceStatus.DISABLED,
+    val roadDataStatus: RoadDataStatus = RoadDataStatus.IDLE,
+    val hazardSelection: HazardSelection? = null,
+    val isLayersDialogOpen: Boolean = false
+)
+
+private data class RoadUiSlice(
+    val speedLimit: SpeedLimitInfo,
+    val roadLayers: RoadLayerSettings,
+    val overlay: RoadOverlayPayload,
+    val trafficStatus: TrafficServiceStatus,
+    val dataStatus: RoadDataStatus
 )
 
 private data class SearchAndStatusState(
@@ -71,8 +92,9 @@ private data class SearchAndStatusState(
     val bannerMessage: String? = null,
     val hasFinePermission: Boolean = false,
     val hasCoarsePermission: Boolean = false,
-    val speedLimit: SpeedLimitInfo = SpeedLimitInfo.UNAVAILABLE,
-    val isSettingsOpen: Boolean = false
+    val hazardSelection: HazardSelection? = null,
+    val isSettingsOpen: Boolean = false,
+    val isLayersOpen: Boolean = false
 )
 
 /**
@@ -91,6 +113,7 @@ class NavigationViewModel(
     private val navigationEngine: NavigationEngine,
     private val voiceGuidanceManager: VoiceGuidanceManager,
     val mapController: MapLibreController,
+    private val roadIntelligence: RoadIntelligenceCoordinator,
     private val hasFinePermissionCheck: () -> Boolean,
     private val hasCoarsePermissionCheck: () -> Boolean,
     private val configState: StateFlow<AppConfig>,
@@ -105,17 +128,21 @@ class NavigationViewModel(
         )
     )
 
-    private val speedLimitProvider: SpeedLimitProvider = MapFeatureSpeedLimitProvider {
-        val loc = locationRepository.currentLocation.value ?: return@MapFeatureSpeedLimitProvider null
-        mapController.queryRenderedMaxSpeedTagAt(loc.point)
-    }
-
     private var searchDebounceJob: Job? = null
     private var routeCalculationJob: Job? = null
     private var activeRerouteJob: Job? = null
     private var pendingDestinationAwaitingFix: SearchResult? = null
     private val routeRequestCounter = AtomicLong(0L)
-    private var lastSpeedLimitStepKey: String? = null
+
+    private val roadUiFlow = combine(
+        roadIntelligence.speedLimit,
+        roadIntelligence.layerSettings,
+        roadIntelligence.overlay,
+        roadIntelligence.trafficStatus,
+        roadIntelligence.dataStatus
+    ) { speedLimit, layers, overlay, traffic, data ->
+        RoadUiSlice(speedLimit, layers, overlay, traffic, data)
+    }
 
     val uiState: StateFlow<NavigationUiState> = combine(
         navigationEngine.state,
@@ -127,9 +154,11 @@ class NavigationViewModel(
             mapController.cameraController.is3dPerspectiveEnabled,
             voiceGuidanceManager.isMuted,
             voiceGuidanceManager.availability,
-            combine(mapController.mapErrorMessage, configState) { mapErr, cfg -> mapErr to cfg }
-        ) { following, is3d, muted, voiceAvail, (mapErr, cfg) ->
-             AuxUiSlice(following, is3d, muted, voiceAvail, mapErr, cfg)
+            combine(mapController.mapErrorMessage, configState, roadUiFlow) { mapErr, cfg, road ->
+                Triple(mapErr, cfg, road)
+            }
+        ) { following, is3d, muted, voiceAvail, (mapErr, cfg, road) ->
+             AuxUiSlice(following, is3d, muted, voiceAvail, mapErr, cfg, road)
         }
     ) { navState, loc, gpsStatus, local, aux ->
         val mergedBanner = local.bannerMessage
@@ -152,9 +181,15 @@ class NavigationViewModel(
             is3dCamera = aux.is3d,
             isVoiceMuted = aux.muted,
             voiceAvailability = aux.voiceAvail,
-            speedLimitInfo = local.speedLimit,
+            speedLimitInfo = aux.road.speedLimit,
             isSettingsDialogOpen = local.isSettingsOpen,
-            config = aux.config
+            config = aux.config,
+            roadLayers = aux.road.roadLayers,
+            roadOverlay = aux.road.overlay,
+            trafficStatus = aux.road.trafficStatus,
+            roadDataStatus = aux.road.dataStatus,
+            hazardSelection = local.hazardSelection,
+            isLayersDialogOpen = local.isLayersOpen
         )
     }.stateIn(
         scope = viewModelScope,
@@ -172,12 +207,25 @@ class NavigationViewModel(
         val muted: Boolean,
         val voiceAvail: VoiceEngineAvailability,
         val mapError: String?,
-        val config: AppConfig
+        val config: AppConfig,
+        val road: RoadUiSlice
     )
 
     init {
         mapController.onAlternativeRouteTapped = { routeId ->
             onSelectAlternativeById(routeId)
+        }
+        mapController.onViewportIdle = { bounds, zoom, center ->
+            roadIntelligence.onViewportChanged(bounds, zoom, center)
+        }
+        mapController.onHazardSelected = { selection ->
+            localState.value = localState.value.copy(hazardSelection = selection)
+        }
+        viewModelScope.launch {
+            navigationEngine.state
+                .map { it.activeRoute }
+                .distinctUntilChangedBy { it?.id }
+                .collect { route -> roadIntelligence.onRouteChanged(route) }
         }
 
         locationRepository.refreshPermissionsAndStatus()
@@ -216,12 +264,6 @@ class NavigationViewModel(
                         if (isOnActiveCorridor) {
                             voiceGuidanceManager.onProgressUpdated(progress, location.smoothedSpeedKmh)
                         }
-                        refreshSpeedLimitIfRoadChanged(
-                            location.point,
-                            progress.currentStepIndex,
-                            progress.currentRoadName,
-                            progress.currentStepMaxSpeedKmh
-                        )
                     }
 
                     when (event) {
@@ -235,24 +277,11 @@ class NavigationViewModel(
                         NavigationEngine.EngineEvent.None -> Unit
                     }
                 }
+
+                // Road intelligence (speed limit, cameras, traffic) consumes the same fix; it never blocks navigation.
+                roadIntelligence.onLocation(location, navigationEngine.state.value)
             }
         }
-    }
-
-    private suspend fun refreshSpeedLimitIfRoadChanged(
-        point: GeoPoint,
-        stepIndex: Int,
-        roadName: String,
-        stepMaxSpeedKmh: Int?
-    ) {
-        val stepKey = "${stepIndex}_$roadName"
-        if (stepKey == lastSpeedLimitStepKey) return
-        lastSpeedLimitStepKey = stepKey
-
-        val resolved = withContext(dispatchers.main) {
-            speedLimitProvider.getSpeedLimitForSegment(point, roadName, stepMaxSpeedKmh)
-        }
-        localState.value = localState.value.copy(speedLimit = resolved)
     }
 
     fun onPermissionsUpdated() {
@@ -474,7 +503,6 @@ class NavigationViewModel(
         val started = navigationEngine.startNavigation(currentLoc)
         if (!started) return
 
-        lastSpeedLimitStepKey = null
         voiceGuidanceManager.ensureInitialized()
         voiceGuidanceManager.onRouteChanged()
         locationRepository.setTrackingMode(LocationTrackingMode.ACTIVE_NAVIGATION)
@@ -496,14 +524,13 @@ class NavigationViewModel(
             query = "",
             isCalculatingRoute = false,
             bannerMessage = null,
-            speedLimit = SpeedLimitInfo.UNAVAILABLE
+            hazardSelection = null
         )
     }
 
     fun onEndNavigation() {
         activeRerouteJob?.cancel()
         activeRerouteJob = null
-        lastSpeedLimitStepKey = null
         navigationEngine.stopNavigation()
         voiceGuidanceManager.stopSpeaking()
         NavigationLocationService.stop(appContext)
@@ -511,7 +538,7 @@ class NavigationViewModel(
         localState.value = localState.value.copy(
             query = "",
             bannerMessage = null,
-            speedLimit = SpeedLimitInfo.UNAVAILABLE
+            hazardSelection = null
         )
     }
 
@@ -570,7 +597,6 @@ class NavigationViewModel(
                         )
                     }
                     if (applied) {
-                        lastSpeedLimitStepKey = null
                         voiceGuidanceManager.onRerouteCompleted()
                         navigationEngine.state.value.progress?.let { prog ->
                             voiceGuidanceManager.onProgressUpdated(
@@ -611,6 +637,22 @@ class NavigationViewModel(
     fun onZoomIn() = mapController.zoomIn()
 
     fun onZoomOut() = mapController.zoomOut()
+
+    fun onUpdateRoadLayers(transform: (RoadLayerSettings) -> RoadLayerSettings) {
+        roadIntelligence.updateLayers(transform)
+    }
+
+    fun onOpenLayersDialog() {
+        localState.value = localState.value.copy(isLayersOpen = true)
+    }
+
+    fun onCloseLayersDialog() {
+        localState.value = localState.value.copy(isLayersOpen = false)
+    }
+
+    fun onDismissHazardSelection() {
+        localState.value = localState.value.copy(hazardSelection = null)
+    }
 
     fun onDismissBanner() {
         localState.value = localState.value.copy(bannerMessage = null)
@@ -678,6 +720,7 @@ class NavigationViewModel(
                         navigationEngine = container.navigationEngine,
                         voiceGuidanceManager = container.voiceGuidanceManager,
                         mapController = mapController,
+                        roadIntelligence = container.roadIntelligence,
                         hasFinePermissionCheck = container.locationManagerProvider::hasFinePermission,
                         hasCoarsePermissionCheck = container.locationManagerProvider::hasCoarsePermission,
                         configState = container.configFlow,

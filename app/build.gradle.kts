@@ -31,6 +31,16 @@ android {
         val osrmBaseUrl = providers.gradleProperty("OSRM_BASE_URL")
             .getOrElse("https://router.project-osrm.org")
 
+        // Road intelligence. The TomTom key is supplied at build time (gradle property or env var)
+        // and is never committed. Without it, the traffic layer reports "not configured".
+        val tomTomApiKey = providers.gradleProperty("TOMTOM_API_KEY")
+            .orElse(providers.environmentVariable("TOMTOM_API_KEY"))
+            .getOrElse("")
+        val overpassBaseUrl = providers.gradleProperty("OVERPASS_BASE_URL")
+            .getOrElse("https://overpass.private.coffee/api/interpreter")
+
+        buildConfigField("String", "TOMTOM_API_KEY", "\"$tomTomApiKey\"")
+        buildConfigField("String", "DEFAULT_OVERPASS_BASE_URL", "\"$overpassBaseUrl\"")
         buildConfigField("String", "DEFAULT_MAP_STYLE_URL", "\"$mapStyleUrl\"")
         buildConfigField("String", "DEFAULT_DARK_MAP_STYLE_URL", "\"$darkMapStyleUrl\"")
         buildConfigField("String", "DEFAULT_PHOTON_BASE_URL", "\"$photonBaseUrl\"")

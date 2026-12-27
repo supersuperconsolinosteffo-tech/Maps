@@ -66,7 +66,36 @@ data class AppConfig(
 
     // 3D Navigation camera
     val navCameraTiltDegrees: Double = 55.0,
-    val navCameraMinUpdateIntervalMs: Long = 750L
+    val navCameraMinUpdateIntervalMs: Long = 750L,
+
+    // Road intelligence: traffic (TomTom Traffic Flow Segment Data), OSM speed limits,
+    // fixed speed cameras and traffic signals (Overpass API). Credentials are injected
+    // from local Gradle properties at build time and never committed.
+    val overpassBaseUrl: String = DEFAULT_OVERPASS_BASE_URL,
+    val tomTomApiKey: String = "",
+    val tomTomFlowBaseUrl: String = DEFAULT_TOMTOM_FLOW_BASE_URL,
+    val trafficCacheTtlMs: Long = 180_000L,
+    val trafficRefreshIntervalMs: Long = 180_000L,
+    val trafficViewportRefreshIntervalMs: Long = 300_000L,
+    val trafficRouteSampleSpacingMeters: Double = 1_000.0,
+    val trafficRouteSampleCount: Int = 10,
+    val trafficViewportSampleGrid: Int = 3,
+    val trafficMinConfidence: Double = 0.4,
+    val trafficDailyRequestBudget: Int = 600,
+    val trafficBackoffRateLimitedMs: Long = 900_000L,
+    val trafficBackoffOfflineMs: Long = 60_000L,
+    val roadDataTtlMs: Long = 86_400_000L,
+    val roadWayCacheMaxCells: Int = 12,
+    val roadPoiCacheMaxCells: Int = 64,
+    val roadViewportMaxCells: Int = 16,
+    val roadRouteMaxPoiCells: Int = 24,
+    val roadMinZoomForPois: Double = 11.0,
+    val overpassMinIntervalMs: Long = 1_500L,
+    val overpassBackoffMs: Long = 60_000L,
+    val speedLimitMatchRadiusMeters: Double = 25.0,
+    val cameraWarningLateralToleranceMeters: Double = 20.0,
+    val cameraWarningMinIntervalMs: Long = 15_000L,
+    val cameraWarningLeadSeconds: Double = 25.0
 ) {
     companion object {
         const val DEFAULT_LIGHT_STYLE_URL = "https://tiles.openfreemap.org/styles/liberty"
@@ -75,5 +104,7 @@ data class AppConfig(
         const val DEFAULT_PHOTON_BASE_URL = "https://photon.komoot.io/api/"
         const val DEFAULT_NOMINATIM_SEARCH_URL = "https://nominatim.openstreetmap.org/search"
         const val DEFAULT_OSRM_BASE_URL = "https://router.project-osrm.org"
+        const val DEFAULT_OVERPASS_BASE_URL = "https://overpass.private.coffee/api/interpreter"
+        const val DEFAULT_TOMTOM_FLOW_BASE_URL = "https://api.tomtom.com/traffic/services/4/flowSegmentData/absolute"
     }
 }

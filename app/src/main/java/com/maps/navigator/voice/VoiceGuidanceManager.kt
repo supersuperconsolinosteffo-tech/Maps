@@ -323,6 +323,16 @@ class VoiceGuidanceManager(
         onReroutingStarted()
     }
 
+    /**
+     * Speaks a road-hazard warning (for example a speed camera) without flushing the
+     * navigation queue. Honours the mute setting and never repeats the same utterance key.
+     */
+    fun announceHazard(text: String) {
+        if (_isMuted.value) return
+        val key = "hazard_${System.currentTimeMillis()}"
+        speakInternal(text = text, utteranceId = key, flushQueue = false)
+    }
+
     private fun speakInternal(text: String, utteranceId: String, flushQueue: Boolean) {
         if (_isMuted.value) return
         if (!isInitialized) {
